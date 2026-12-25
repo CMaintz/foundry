@@ -147,11 +147,22 @@ EOF
 description = "Auto-fix what is mechanically fixable; never opinionated"
 # The prune pass drops suppressions whose violation no longer exists, which is
 # what makes the baseline a one-way ratchet: fix an `any`, and it can never be
-# silently re-suppressed.
+# silently re-suppressed. ESLint writes the baseline in its own layout with no final
+# newline, after prettier has run, and creates an empty one when the repo has none;
+# either fails the next `prettier --check`. So prune only an existing baseline, then
+# format it.
 run = [
     "prettier --write .",
-    "eslint . --fix",
-    "eslint . --prune-suppressions",
+    # Without the flag, a suppression the fix made stale exits 2 and mise stops here,
+    # so the prune below never ran and the baseline never shrank.
+    "eslint . --fix --pass-on-unpruned-suppressions",
+    '''
+set -eu
+if [ -f eslint-suppressions.json ]; then
+  eslint . --prune-suppressions
+  prettier --write eslint-suppressions.json
+fi
+''',
 ]
 
 # Provision the pinned habit-hooks (core + language plugin, same version) into a
