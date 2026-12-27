@@ -1,6 +1,8 @@
+import importlib.util
 import json
 import subprocess
 import sys
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
 import pytest
@@ -597,3 +599,152 @@ class TestWorkflowApprove:
         base = commit("# docs\n", path="docs/ci.md")
         head = commit("# docs\npull-requests: " + "write\n", path="docs/ci.md")
         assert run_cli(cwd, "workflow-approve", base, head).returncode == 0
+
+
+# A consumer mise.toml on the foundry-task layout, cut down to what a pin bump touches.
+PIN_TEMPLATE = """[env]
+FOUNDRY_STACK = "ts"
+FOUNDRY_SCRIPTS_REF = "{ref}"
+
+[tasks."setup:foundry-scripts"]
+run = '''
+scripts='
+{digests}
+'
+'''
+
+[tasks.lint]
+run = "lint"
+"""
+
+
+def pin_file(ref, digests, **edits):
+    text = PIN_TEMPLATE.format(ref=ref, digests="\n".join(f"{n} {d}" for n, d in digests.items()))
+    for old, new in edits.items():
+        text = text.replace(old, new)
+    return text
+
+
+OLD = {"foundry-task": "a" * 64, "foundry-verb-wrap": "b" * 64}
+NEW = {"foundry-task": "c" * 64, "foundry-verb-wrap": "b" * 64, "foundry-smells": "d" * 64}
+
+
+class FakeFoundry:
+    """Stands in for fetching mise/<stack>.toml at a Foundry tag: no network in tests."""
+
+    def __init__(self, tags, error=None):
+        self.tags, self.error, self.calls = tags, error, []
+
+    def __call__(self, tag, stack):
+        self.calls.append((tag, stack))
+        if self.error:
+            raise self.error
+        if tag not in self.tags:
+            raise subprocess.CalledProcessError(128, ["git", "fetch"], stderr=f"couldn't find remote ref refs/tags/{tag}")
+        return pin_file(tag, self.tags[tag])
+
+
+class TestPinBump:
+    FOUNDRY = FakeFoundry({"v2.15.0": NEW})
+
+    def problems(self, new, old=None, fetch=FOUNDRY):
+        return guard.pin_bump_problems(old or pin_file("v2.14.0", OLD), new, fetch)
+
+    def test_bump_to_a_tag_with_that_tags_digests_passes(self):
+        assert self.problems(pin_file("v2.15.0", NEW)) == []
+
+    def test_crlf_checkout_of_the_same_bump_passes(self):
+        assert self.problems(pin_file("v2.15.0", NEW).replace("\n", "\r\n")) == []
+
+    def test_digests_that_do_not_match_the_tag_fail(self):
+        tampered = {**NEW, "foundry-task": "e" * 64}
+        assert any("foundry-task" in p for p in self.problems(pin_file("v2.15.0", tampered)))
+
+    def test_dropping_a_script_the_tag_lists_fails(self):
+        assert self.problems(pin_file("v2.15.0", {k: v for k, v in NEW.items() if k != "foundry-smells"}))
+
+    def test_pin_to_a_ref_that_is_not_a_release_tag_fails(self):
+        fetch = FakeFoundry({"main": NEW})
+        assert self.problems(pin_file("main", NEW), fetch=fetch)
+        assert fetch.calls == []
+
+    def test_pin_to_a_tag_foundry_does_not_have_fails(self):
+        assert self.problems(pin_file("v9.9.9", NEW))
+
+    def test_any_fetch_error_fails_closed(self):
+        fetch = FakeFoundry({"v2.15.0": NEW}, error=OSError("network unreachable"))
+        assert any("cannot verify" in p for p in self.problems(pin_file("v2.15.0", NEW), fetch=fetch))
+
+    def test_moving_back_to_an_older_tag_fails(self):
+        fetch = FakeFoundry({"v2.13.0": NEW})
+        assert self.problems(pin_file("v2.13.0", NEW), fetch=fetch)
+
+    def test_any_other_edit_fails(self):
+        assert self.problems(pin_file("v2.15.0", NEW, **{'run = "lint"': 'run = "exit 0"'}))
+
+    def test_a_comment_edit_fails(self):
+        assert self.problems(pin_file("v2.15.0", NEW, **{"[tasks.lint]": "# tweak\n[tasks.lint]"}))
+
+    def test_digest_line_moved_out_of_the_block_fails(self):
+        # Same digest set, but one line now sits in another task's body, where it would run.
+        moved = pin_file("v2.15.0", {k: v for k, v in NEW.items() if k != "foundry-smells"},
+                         **{'run = "lint"': f"run = '''\nfoundry-smells {'d' * 64}\n'''"})
+        assert self.problems(moved)
+
+    def test_changing_the_stack_fails(self):
+        assert self.problems(pin_file("v2.15.0", NEW, **{'"ts"': '"php"'}))
+
+    def test_file_without_a_stack_fails(self):
+        no_stack = {'FOUNDRY_STACK = "ts"\n': ""}
+        assert self.problems(pin_file("v2.15.0", NEW, **no_stack), old=pin_file("v2.14.0", OLD, **no_stack))
+
+    def test_the_template_of_the_repos_own_stack_is_checked(self):
+        fetch = FakeFoundry({"v2.15.0": NEW})
+        self.problems(pin_file("v2.15.0", NEW), fetch=fetch)
+        assert fetch.calls == [("v2.15.0", "ts")]
+
+    def test_what_foundry_bump_writes_passes(self):
+        bump = SCRIPT.parent / "foundry-bump"
+        spec = importlib.util.spec_from_loader("foundry_bump", SourceFileLoader("foundry_bump", str(bump)))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        old = pin_file("v2.14.0", OLD)
+        assert self.problems(mod.bumped(old, "v2.15.0", pin_file("v2.15.0", NEW)), old=old) == []
+
+
+class TestFetchTemplate:
+    """The real fetch, against a local repo standing in for Foundry."""
+
+    @pytest.fixture
+    def foundry(self, tmp_path):
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=tmp_path,
+                           check=True, capture_output=True)
+
+        git("init", "-q", "-b", "main")
+        (tmp_path / "mise").mkdir()
+        (tmp_path / "mise" / "ts.toml").write_text("tagged\n", encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-qm", "t")
+        git("tag", "v1.2.3")
+        (tmp_path / "mise" / "ts.toml").write_text("branch\n", encoding="utf-8")
+        git("commit", "-qam", "b")
+        git("branch", "v1.2.4")
+        return str(tmp_path)
+
+    def test_reads_the_template_at_a_tag(self, foundry):
+        assert guard.fetch_template("v1.2.3", "ts", foundry) == "tagged\n"
+
+    def test_a_branch_named_like_a_release_is_not_a_tag(self, foundry):
+        with pytest.raises(subprocess.CalledProcessError):
+            guard.fetch_template("v1.2.4", "ts", foundry)
+
+
+class TestPinBumpCli:
+    def test_a_pin_to_a_branch_exits_1_without_fetching(self, repo):
+        cwd, commit = repo
+        base = commit(pin_file("v2.14.0", OLD), path="mise.toml")
+        head = commit(pin_file("main", NEW), path="mise.toml")
+        r = run_cli(cwd, "pin-bump", base, head, "mise.toml")
+        assert r.returncode == 1
+        assert "not a Foundry release tag" in r.stderr

@@ -319,6 +319,16 @@ jobs:
                   echo "  safe (no test quarantined): $f"
                 else echo "  REVIEW (test quarantined): $f"; review="$review $f"; fi
                 ;;
+              *mise.toml)
+                # A pure Foundry pin bump (what the foundry-bump workflow opens) moves only
+                # FOUNDRY_SCRIPTS_REF to a newer release tag and copies that tag's sha256
+                # lines. The guard checks them against Foundry's own template at the tag, so
+                # it cannot smuggle in other scripts; any other edit, or a failed fetch,
+                # still needs the label.
+                if python3 .foundry/scripts/ruleset_guard.py pin-bump "$BASE" "$HEAD" "$f"; then
+                  echo "  safe (Foundry pin bump, digests verified against the tag): $f"
+                else echo "  REVIEW (config - not a verified Foundry pin bump): $f"; review="$review $f"; fi
+                ;;
               *)
                 # Config / threshold / workflow files: direction can't be proven
                 # generically (is a changed number a raised floor or a lowered
