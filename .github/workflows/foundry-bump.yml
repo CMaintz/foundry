@@ -13,8 +13,11 @@
 # Renovate stays out of it: the digests come from Foundry's template at the new tag,
 # which Renovate cannot compute. foundry-init scaffolds a daily caller.
 #
-# The PR touches only mise.toml, and only the pin and its digest lines, which ruleset-guard
-# verifies against Foundry's template at that tag; it needs no ruleset-change label.
+# The PR touches only mise.toml, and only the pin and its digest lines, so ruleset-guard's
+# bundled check does not fire on it and it needs no ruleset-change label. setup:foundry-scripts
+# refuses any fetched file whose digest is wrong, so a bad digest fails the PR's gate. If the
+# bump is later bundled with source changes, ruleset-guard's pin-bump check verifies the
+# digests against Foundry's template at the tag before letting it through unlabelled.
 # Auth follows bootstrap.yml: a PR opened with GITHUB_TOKEN waits for a manual approval
 # before its checks run, so pass the same optional GitHub App to skip that.
 name: foundry-bump
@@ -132,4 +135,4 @@ jobs:
           git push -u origin "$branch"
           gh pr create --base "$BASE_BRANCH" --head "$branch" \
             --title "chore(deps): bump Foundry scripts to $TAG" \
-            --body "Moves \`FOUNDRY_SCRIPTS_REF\` in \`$path\` to Foundry [$TAG](https://github.com/CMaintz/foundry/releases/tag/$TAG), with the sha256 lines from Foundry's template at that tag. The task bodies and gate scripts come from that release from now on; read its notes for what changed. ruleset-guard checks the digests against the tag, so no label is needed. $note"
+            --body "Moves \`FOUNDRY_SCRIPTS_REF\` in \`$path\` to Foundry [$TAG](https://github.com/CMaintz/foundry/releases/tag/$TAG), with the sha256 lines from Foundry's template at that tag. The task bodies and gate scripts come from that release from now on; read its notes for what changed. It touches nothing but the pin, so no label is needed; the gate fetches and digest-checks the new scripts. $note"

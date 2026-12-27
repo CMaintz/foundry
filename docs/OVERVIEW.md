@@ -290,8 +290,11 @@ scaffolds a daily `foundry-bump.yml` caller: when Foundry has a newer `vX.Y.Z` t
 rewrites only the pin and the digest lines, copied from Foundry's template for the
 repo's stack at that tag, and opens one PR on a branch named for the release. A second
 run finds the branch or PR and opens nothing, and a current repo gets nothing.
-ruleset-guard's `pin-bump` check lets such a PR through without `ruleset-change`: it
-passes only a `mise.toml` change that moves the pin forward to a release tag and carries
+Such a PR touches only `mise.toml`, so ruleset-guard's bundled check (ruleset file
+plus source) does not fire and it needs no label; the PR's own gate fetches the new
+scripts and refuses any whose digest is wrong. When a `mise.toml` change does come
+bundled with source, ruleset-guard's `pin-bump` check lets it through without
+`ruleset-change` only if it is a pure bump: it passes only a `mise.toml` change that moves the pin forward to a release tag and carries
 exactly that tag's digest lines for the file's `FOUNDRY_STACK`, checked against the
 template fetched from Foundry's `refs/tags/<tag>` (a branch of the same name cannot
 answer). Any other edit, a move to an older tag, or a failed fetch falls back to needing

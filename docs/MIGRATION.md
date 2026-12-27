@@ -4,8 +4,7 @@ For repos scaffolded at v2.14.0 or earlier, whose `mise.toml` still carries the 
 every verb. On the new layout the bodies come from `foundry-task`, fetched and sha256-checked
 at `FOUNDRY_SCRIPTS_REF` like the other Foundry scripts, and the `mise.toml` keeps one `run`
 line per task plus its pins and env. From then on a fix to a body reaches the repo through a
-pin bump that the scaffolded `foundry-bump` workflow opens on its own, and ruleset-guard lets
-that bump through without a label.
+pin bump that the scaffolded `foundry-bump` workflow opens on its own, and that needs no label.
 
 Do this once per repo, on the first Foundry release that ships `foundry-task` (call it
 `<tag>`).
@@ -30,24 +29,35 @@ Do this once per repo, on the first Foundry release that ships `foundry-task` (c
    you really changed. Do not edit the `FOUNDRY_SCRIPTS_REF` line or the sha256 lines; they
    come from the template at `<tag>` as they are.
 
-3. **Add the bump workflow.** Re-run the scaffolder at the tag. It never overwrites a file,
-   so it only adds what is missing, here `.github/workflows/foundry-bump.yml`:
+3. **Add the bump workflow** as `.github/workflows/foundry-bump.yml` (what `foundry-init`
+   writes for a new repo; one job per package in a monorepo). Don't re-run `foundry-init` on
+   an established repo for this: it would also restore presets you removed and touch repo
+   settings.
 
-   ```bash
-   curl -fsSL https://raw.githubusercontent.com/CMaintz/foundry/<tag>/scripts/foundry-init.sh \
-     | FOUNDRY_REF=<tag> bash -s -- <stack> [working_dir]
+   ```yaml
+   name: foundry-bump
+   on:
+     workflow_dispatch: {}
+     schedule:
+       - cron: '30 6 * * *'   # daily: one PR per new Foundry release, none when current
+   jobs:
+     bump:
+       uses: CMaintz/foundry/.github/workflows/foundry-bump.yml@<tag>
+       with:
+         working_directory: "."
+       permissions: { contents: write, pull-requests: write }
    ```
 
-   It calls the reusable `foundry-bump.yml` daily; pass `app_client_id` and
-   `app_private_key` as for `bootstrap.yml` if you want its PRs' checks to run without an
-   approval.
+   Pass `app_client_id` and `app_private_key` as for `bootstrap.yml` if you want its PRs'
+   checks to run without an approval.
 
 4. **Run it.** `mise install` fetches the new scripts, then `mise run gate`. Every verb
    should give the same result as before the move.
 
-5. **Open the PR with the `ruleset-change` label.** This one PR changes `mise.toml` beyond
-   the pin and adds a workflow that has `pull-requests: write`, so both ruleset-guard checks
-   want a human on record. Later bump PRs need no label.
+5. **Open the PR with the `ruleset-change` label.** It adds a workflow with
+   `pull-requests: write`, which ruleset-guard's workflow-approve check refuses without the
+   label, and it rewrites `mise.toml`, which the bundled check reviews if the PR also touches
+   source. Later bump PRs touch only the pin and need no label.
 
 ## What changes in behaviour
 
@@ -67,4 +77,5 @@ kit-triage (ts) differed from the v2.14.0 template in two lines, `node = "22.23.
 `gitleaks = "8.30.1"`. Its migration is the ts template at `<tag>` with those two lines put
 back. On a copy, `mise run gate` passed before and after with the same exit code for every
 verb, and changed-scope lint, a deliberately unformatted file and a planted key gave the same
-exit codes and output on both layouts.
+exit codes and output on both layouts. With a snooze baseline seeded and a smelly file
+planted, `mise run smells` failed with the same findings on both.
