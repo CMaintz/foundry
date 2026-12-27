@@ -283,18 +283,25 @@ into each repo:
 - **`foundry-bump`**, run by the reusable `foundry-bump.yml` the same way.
 
 **Moving the pin.** `cut-release.sh` writes the pin and the digests into the release
-commit, so a template at a tag pins itself. `FOUNDRY_SCRIPTS_REF` is deliberately not
+commit, so a template at a tag pins itself. Between a merge that adds a fetched script
+and the next release, `main`'s templates list that script's digest while still pinned to
+the previous tag, which lacks it: a repo scaffolded from `main` then fails
+`setup:foundry-scripts` with "not found at <ref>: the pin predates it". Cut a release
+right after such a merge. `FOUNDRY_SCRIPTS_REF` is deliberately not
 Renovate-tracked, since Renovate cannot compute the digests. Instead `foundry-init`
 scaffolds a daily `foundry-bump.yml` caller: when Foundry has a newer `vX.Y.Z` tag
-(found with `git ls-remote`, so the floating `vN` alias and branches never count), it
+(found with `git ls-remote`, so the floating `vN` alias and branches never count) and
+the repo is pinned to an older `vX.Y.Z` tag (a SHA, branch or `vN` pin may be ahead, so
+it is left alone), it
 rewrites only the pin and the digest lines, copied from Foundry's template for the
 repo's stack at that tag, and opens one PR on a branch named for the release. A second
-run finds the branch or PR and opens nothing, and a current repo gets nothing.
+run finds that release's PR, in any state, and opens nothing; a branch left with no PR
+gets one; an older open bump is closed in favour of the new one.
 Such a PR touches only `mise.toml`, so ruleset-guard's bundled check (ruleset file
 plus source) does not fire and it needs no label; the PR's own gate fetches the new
 scripts and refuses any whose digest is wrong. When a `mise.toml` change does come
 bundled with source, ruleset-guard's `pin-bump` check lets it through without
-`ruleset-change` only if it is a pure bump: it passes only a `mise.toml` change that moves the pin forward to a release tag and carries
+`ruleset-change` only if it is a pure bump: it passes only a `mise.toml` change that moves the pin forward from one release tag to another and carries
 exactly that tag's digest lines for the file's `FOUNDRY_STACK`, checked against the
 template fetched from Foundry's `refs/tags/<tag>` (a branch of the same name cannot
 answer). Any other edit, a move to an older tag, or a failed fetch falls back to needing
@@ -617,8 +624,8 @@ same six verbs and smell names, with nothing already built changing.
   widening that file slips the guard.
 - **Pins are hand-maintained across many files.** `HABIT_HOOKS_VERSION` and the PMD
   version live in templates, facade input defaults, and Renovate comments that must
-  agree (`FOUNDRY_SCRIPTS_REF` now moves through `foundry-bump`, Section 8). A current example of the drift
-  risk: the `gate.yml` facade default PMD version and the `mise/java.toml` pin do not
+  agree (`FOUNDRY_SCRIPTS_REF` moves through `foundry-bump`, Section 8). A current
+  example of the drift risk: the `gate.yml` facade default PMD version and the `mise/java.toml` pin do not
   match.
 - **The PR-create guard is a guardrail, not a boundary** (Section 10): a different
   tool or a direct script call sidesteps it. The real stop is required CI checks.

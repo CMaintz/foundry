@@ -213,7 +213,9 @@ template's `FOUNDRY_SCRIPTS_REF` and script sha256 lines at the new tag (so a re
 scaffolded at the tag fetches and verifies that tag's scripts, and a consumer's
 `foundry-bump` workflow can copy them), tags + pushes,
 creates the GitHub release, and advances the `vX` alias - deterministically, in one
-auditable step. It **refuses** a non-major bump when it sees a breaking commit, so
+auditable step. Cut a release right after merging a change that adds a fetched script:
+until then `main`'s templates list its digest while pinned to the previous tag, which
+lacks it, so a repo scaffolded from `main` fails its first `mise install`. It **refuses** a non-major bump when it sees a breaking commit, so
 semver can't silently slip. (This replaced release-please, whose separate manifest
 state could desync from the tags.)
 

@@ -7,7 +7,10 @@ line per task plus its pins and env. From then on a fix to a body reaches the re
 pin bump that the scaffolded `foundry-bump` workflow opens on its own, and that needs no label.
 
 Do this once per repo, on the first Foundry release that ships `foundry-task` (call it
-`<tag>`).
+`<tag>`). Take the template from that tag, not from `main`: until the release is cut,
+`main`'s templates list `foundry-task` while still pinned to v2.14.0, which does not have
+it, and `setup:foundry-scripts` stops with "foundry-task not found at v2.14.0: the pin
+predates it". In a monorepo, do steps 1, 2 and 4 for each package's `mise.toml`.
 
 ## Steps
 
@@ -48,8 +51,11 @@ Do this once per repo, on the first Foundry release that ships `foundry-task` (c
        permissions: { contents: write, pull-requests: write }
    ```
 
-   Pass `app_client_id` and `app_private_key` as for `bootstrap.yml` if you want its PRs'
-   checks to run without an approval.
+   In a monorepo, add one job per package (`bump-<package>`, each with its
+   `working_directory`). Pass `app_client_id` and `app_private_key` as for `bootstrap.yml`
+   if you want its PRs' checks to run without an approval. While in `.github/workflows/`,
+   move the `@ref` of the `security.yml`, `gate.yml`, `ratchet.yml` and `bootstrap.yml`
+   callers to `<tag>` as well, so ruleset-guard knows the `pin-bump` check.
 
 4. **Run it.** `mise install` fetches the new scripts, then `mise run gate`. Every verb
    should give the same result as before the move.
@@ -65,6 +71,9 @@ Do this once per repo, on the first Foundry release that ships `foundry-task` (c
   body, whose stale-suppression exit stopped the prune.
 - `smells` on ts, java, php and dotnet always runs through `foundry-smells`, which writes
   per-smell counts for `loop-report`. The gate decision is the same.
+- java `setup:pmd` fails when the PMD download fails, and checks the zip against a sha256
+  per `PMD_VERSION`. A repo pinning a PMD that foundry-task has no digest for sets
+  `PMD_SHA256` in `[env]`.
 - Every task that runs `foundry-task` depends on `setup:foundry-scripts`, so the cached
   scripts are re-verified before any task runs, not only before `gate`.
 
@@ -73,7 +82,9 @@ template or in `foundry-task`, not as something to adjust around.
 
 ## Worked example: kit-triage
 
-kit-triage (ts) differed from the v2.14.0 template in two lines, `node = "22.23.4"` and
+This ran against fake releases, not GitHub: a local copy of Foundry with two tags cut by
+`cut-release.sh`'s pin step, served over `file://` by pointing the copy's `base=` line at
+them. kit-triage (ts) differed from the v2.14.0 template in two lines, `node = "22.23.4"` and
 `gitleaks = "8.30.1"`. Its migration is the ts template at `<tag>` with those two lines put
 back. On a copy, `mise run gate` passed before and after with the same exit code for every
 verb, and changed-scope lint, a deliberately unformatted file and a planted key gave the same
