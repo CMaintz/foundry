@@ -164,3 +164,24 @@ def test_setup_pmd_refuses_a_version_with_no_known_digest(tmp_path):
     r, _ = pmd_setup(tmp_path, SERVE.format(z.as_posix()), PMD_VERSION="7.0.0")
     assert r.returncode != 0
     assert "PMD_SHA256" in r.stderr
+
+
+def test_list_for_an_unknown_stack_fails():
+    r = foundry_task("cobol", "--list")
+    assert r.returncode == 2
+    assert "unknown stack" in r.stderr
+
+
+def test_every_listed_task_runs_functions_that_exist():
+    # A table entry naming a misspelt or deleted function lists fine and then fails only when
+    # a repo runs that task.
+    text = TASK.read_text(encoding="utf-8")
+    defined = set(re.findall(r"^([a-z_]+)\(\) \{", text, re.M))
+    table = re.search(r"^task_table\(\) \{\n  cat <<'EOF'\n(.*?)\nEOF\n\}", text, re.M | re.S)
+    assert table, "foundry-task has no task_table"
+    rows = [line.split() for line in table.group(1).splitlines() if line.strip()]
+    assert rows
+    for key, *fns in rows:
+        assert fns, key
+        for fn in fns:
+            assert fn in defined, f"{key} runs undefined {fn}"

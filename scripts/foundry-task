@@ -10,11 +10,11 @@
 # moving that pin and its digest lines, not by hand-editing a copy in each repo. A repo
 # that needs a different body replaces its one line in mise.toml with its own.
 #
-# Each step below that was its own entry in a mise `run` array runs in its own subshell
-# through `steps`: a step's `exit 0`, `exec`, `cd`, `trap` or `set --` must end that step
-# only, as it did when mise ran each entry as a separate shell. The steps run as plain
-# statements, never in an `&&` chain or an `if`, because either would switch `set -e`
-# off inside them.
+# A task is a list of steps (task_table, at the end). Each step runs in its own subshell,
+# so its `exit 0`, `exec`, `cd`, `trap` or `set --` ends that step only and the next one
+# still runs; the first failing step ends the task with its exit code. Steps run as plain
+# statements, never in an `&&` chain or an `if`, because either would switch `set -e` off
+# inside them.
 set -eu
 
 # The scripts cache this file was fetched into, beside the other Foundry scripts.
@@ -35,14 +35,6 @@ need() {
 
 # sha256sum ships with Linux and Git Bash; macOS has only shasum.
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
-
-# steps <fn>... - run each function in its own subshell, in order; the first failure ends
-# the task with its exit code, as a failing entry in a mise `run` array does.
-steps() {
-  for s in "$@"; do
-    ( "$s" )
-  done
-}
 
 # Common to every stack ------------------------------------------------------------
 
@@ -475,79 +467,81 @@ kotlin_flaky() { flaky_gradle "."; }
 
 # Dispatch -----------------------------------------------------------------------
 
+smells_counts() { smells counts; }
+
+# The one home of which tasks each stack has: `<stack>:<task> <step>...`, each step a
+# function above. --list and the dispatch both read
+# it, so a listed task always has a body.
+task_table() {
+  cat <<'EOF'
+ts:fix ts_fix_format ts_fix_eslint ts_fix_prune
+ts:lint ts_lint_style run_smells
+ts:smells smells_counts
+ts:typecheck ts_typecheck
+ts:test ts_test
+ts:audit ts_npm_audit secrets
+ts:setup:habit-hooks setup_habit_hooks
+ts:arch ts_arch
+ts:test:flaky ts_flaky
+python:fix py_fix_check py_fix_format
+python:lint py_lint_check py_lint_format run_smells
+python:smells smells
+python:typecheck py_typecheck
+python:test py_test
+python:audit py_pip_audit secrets
+python:setup:habit-hooks py_setup_habit_hooks
+python:setup:pytools py_setup_pytools
+python:arch py_arch
+python:test:flaky py_flaky
+php:fix php_fix
+php:lint php_phpcs run_smells
+php:smells smells_counts
+php:typecheck php_typecheck
+php:test php_test
+php:audit php_composer_audit secrets
+php:setup:habit-hooks setup_habit_hooks
+php:test:flaky php_flaky
+java:fix java_fix
+java:lint java_spotless run_novar run_smells
+java:smells smells_counts
+java:typecheck java_typecheck
+java:test java_test
+java:audit gradle_locks osv_audit secrets
+java:setup:habit-hooks setup_habit_hooks
+java:setup:pmd java_setup_pmd
+java:novar java_novar
+java:test:flaky java_flaky
+dotnet:fix dotnet_fix
+dotnet:lint dotnet_format_check run_smells
+dotnet:smells smells_counts
+dotnet:typecheck dotnet_typecheck
+dotnet:test dotnet_test
+dotnet:audit dotnet_vulnerable secrets
+dotnet:setup:habit-hooks dotnet_setup_habit_hooks
+dotnet:test:flaky dotnet_flaky
+kotlin:fix kotlin_fix
+kotlin:lint kotlin_lint
+kotlin:typecheck kotlin_typecheck
+kotlin:test java_test
+kotlin:audit gradle_locks osv_audit secrets
+kotlin:test:flaky kotlin_flaky
+EOF
+}
+
 stack="${FOUNDRY_STACK:?foundry-task: FOUNDRY_STACK is unset (set it in mise.toml [env])}"
 task="${1:?usage: foundry-task <task> | --list}"
 
-tasks_for() {
-  case "$1" in
-    ts) echo "fix lint smells typecheck test audit setup:habit-hooks arch test:flaky" ;;
-    python) echo "fix lint smells typecheck test audit setup:habit-hooks setup:pytools arch test:flaky" ;;
-    php) echo "fix lint smells typecheck test audit setup:habit-hooks test:flaky" ;;
-    java) echo "fix lint smells typecheck test audit setup:habit-hooks setup:pmd novar test:flaky" ;;
-    dotnet) echo "fix lint smells typecheck test audit setup:habit-hooks test:flaky" ;;
-    kotlin) echo "fix lint typecheck test audit test:flaky" ;;
-    *) echo "foundry-task: unknown stack '$1' (ts | python | php | java | dotnet | kotlin)" >&2; exit 2 ;;
-  esac
-}
+rows=$(task_table | awk -v p="$stack:" 'index($1, p) == 1 { print substr($0, length(p) + 1) }')
+if [ -z "$rows" ]; then
+  echo "foundry-task: unknown stack '$stack' (ts | python | php | java | dotnet | kotlin)" >&2
+  exit 2
+fi
+if [ "$task" = --list ]; then printf '%s\n' "$rows" | cut -d' ' -f1; exit 0; fi
 
-if [ "$task" = --list ]; then tasks_for "$stack" | tr ' ' '\n'; exit 0; fi
-
-case "$stack:$task" in
-  ts:fix) steps ts_fix_format ts_fix_eslint ts_fix_prune ;;
-  ts:lint) steps ts_lint_style run_smells ;;
-  ts:typecheck) steps ts_typecheck ;;
-  ts:test) steps ts_test ;;
-  ts:audit) steps ts_npm_audit secrets ;;
-  ts:arch) steps ts_arch ;;
-  ts:test:flaky) steps ts_flaky ;;
-
-  python:setup:pytools) steps py_setup_pytools ;;
-  python:setup:habit-hooks) steps py_setup_habit_hooks ;;
-  python:smells) smells ;;
-  python:fix) steps py_fix_check py_fix_format ;;
-  python:lint) steps py_lint_check py_lint_format run_smells ;;
-  python:typecheck) steps py_typecheck ;;
-  python:test) steps py_test ;;
-  python:audit) steps py_pip_audit secrets ;;
-  python:arch) steps py_arch ;;
-  python:test:flaky) steps py_flaky ;;
-
-  php:fix) steps php_fix ;;
-  php:lint) steps php_phpcs run_smells ;;
-  php:typecheck) steps php_typecheck ;;
-  php:test) steps php_test ;;
-  php:audit) steps php_composer_audit secrets ;;
-  php:test:flaky) steps php_flaky ;;
-
-  java:setup:pmd) steps java_setup_pmd ;;
-  java:fix) steps java_fix ;;
-  java:lint) steps java_spotless run_novar run_smells ;;
-  java:typecheck) steps java_typecheck ;;
-  java:test) steps java_test ;;
-  java:audit) steps gradle_locks osv_audit secrets ;;
-  java:novar) steps java_novar ;;
-  java:test:flaky) steps java_flaky ;;
-
-  dotnet:setup:habit-hooks) steps dotnet_setup_habit_hooks ;;
-  dotnet:fix) steps dotnet_fix ;;
-  dotnet:lint) steps dotnet_format_check run_smells ;;
-  dotnet:typecheck) steps dotnet_typecheck ;;
-  dotnet:test) steps dotnet_test ;;
-  dotnet:audit) steps dotnet_vulnerable secrets ;;
-  dotnet:test:flaky) steps dotnet_flaky ;;
-
-  kotlin:fix) steps kotlin_fix ;;
-  kotlin:lint) steps kotlin_lint ;;
-  kotlin:typecheck) steps kotlin_typecheck ;;
-  kotlin:test) steps java_test ;;
-  kotlin:audit) steps gradle_locks osv_audit secrets ;;
-  kotlin:test:flaky) steps kotlin_flaky ;;
-
-  ts:setup:habit-hooks|php:setup:habit-hooks|java:setup:habit-hooks) setup_habit_hooks ;;
-  ts:smells|php:smells|java:smells|dotnet:smells) smells counts ;;
-  *)
-    tasks_for "$stack" > /dev/null
-    echo "foundry-task: no task '$task' for stack '$stack' (try: foundry-task --list)" >&2
-    exit 2
-    ;;
-esac
+fns=$(printf '%s\n' "$rows" | awk -v t="$task" '$1 == t { $1 = ""; print; exit }')
+if [ -z "$fns" ]; then
+  echo "foundry-task: no task '$task' for stack '$stack' (try: foundry-task --list)" >&2
+  exit 2
+fi
+# Unquoted on purpose: $fns is the table's space-separated list of function names.
+for fn in $fns; do ( "$fn" ); done

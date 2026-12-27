@@ -87,7 +87,9 @@ test('the root mise.toml is scanned with the mise templates', () => {
 });
 
 test('the verb bodies in foundry-task are scanned with the mise templates', () => {
+  // assertNoneReference skips a missing file, so a moved script would pass unscanned.
   assert.ok(miseFiles().includes('scripts/foundry-task'));
+  assert.ok(existsSync('scripts/foundry-task'), 'scripts/foundry-task moved: point the scan at its new home');
 });
 
 test('the leash pattern bans Jev-calling commands and allows the deterministic ones', () => {
