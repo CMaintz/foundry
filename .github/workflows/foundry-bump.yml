@@ -1,0 +1,135 @@
+# Reusable Foundry pin bump - when Foundry has a newer release than the repo's
+# FOUNDRY_SCRIPTS_REF, open one PR moving the pin and its sha256 lines to it.
+#
+#   jobs:
+#     bump:
+#       uses: CMaintz/foundry/.github/workflows/foundry-bump.yml@<ref>
+#       with:
+#         working_directory: "."
+#       permissions:
+#         contents: write
+#         pull-requests: write
+#
+# Renovate stays out of it: the digests come from Foundry's template at the new tag,
+# which Renovate cannot compute. foundry-init scaffolds a daily caller.
+#
+# The PR touches only mise.toml, and only the pin and its digest lines, which ruleset-guard
+# verifies against Foundry's template at that tag; it needs no ruleset-change label.
+# Auth follows bootstrap.yml: a PR opened with GITHUB_TOKEN waits for a manual approval
+# before its checks run, so pass the same optional GitHub App to skip that.
+name: foundry-bump
+
+on:
+  workflow_call:
+    # Input names are snake_case, not kebab: `${{ inputs.foo-bar }}` parses as
+    # `inputs.foo - bar` in Actions expressions and fails the run at startup.
+    inputs:
+      working_directory:
+        description: Directory containing mise.toml.
+        type: string
+        default: "."
+      base_branch:
+        type: string
+        default: "main"
+      app_client_id:
+        description: >-
+          Client ID of a GitHub App with Contents and Pull requests read/write,
+          installed on the repo. Opens the PR as the App so its checks run without
+          approval. Leave empty to fall back to GITHUB_TOKEN.
+        type: string
+        default: ""
+    secrets:
+      app_private_key:
+        description: Private key of the GitHub App in app_client_id.
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  bump:
+    name: Bump the Foundry scripts pin
+    runs-on: ubuntu-latest
+    # contents:write to push the branch; pull-requests:write to open the PR. The caller
+    # grants these when invoking (a reusable workflow inherits them).
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: GitHub App token
+        id: app
+        if: inputs.app_client_id != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ inputs.app_client_id }}
+          private-key: ${{ secrets.app_private_key }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          token: ${{ steps.app.outputs.token || github.token }}
+      # The bump logic is foundry's scripts/foundry-bump plus the ruleset_guard.py it reads
+      # the pin with, fetched at the exact ref this workflow was pinned to, as _guards.yml
+      # does. It runs on the runner's python3 (3.11+ for tomllib), so no setup step.
+      - name: Fetch the bump script from foundry (pinned to this workflow's ref)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .foundry
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/foundry-bump
+            scripts/ruleset_guard.py
+          sparse-checkout-cone-mode: false
+      - name: Move the pin to the newest Foundry release
+        id: bump
+        env:
+          WD: ${{ inputs.working_directory }}
+        run: |
+          set -euo pipefail
+          tag=$(python3 .foundry/scripts/foundry-bump "$WD/mise.toml")
+          if [ -z "$tag" ]; then echo "already on the newest Foundry release - nothing to do"; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Open a PR with the bump
+        if: steps.bump.outputs.tag != ''
+        # github/inputs context via env, never inline in run: (shell-injection).
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          WD: ${{ inputs.working_directory }}
+          TAG: ${{ steps.bump.outputs.tag }}
+          BASE_BRANCH: ${{ inputs.base_branch }}
+        run: |
+          set -euo pipefail
+          path="$WD/mise.toml"
+          path="${path#./}"
+          # One branch per release (and per package, so a monorepo calling this once per
+          # package never pushes two bumps to one branch). A branch or PR that already
+          # exists for it - open, merged or closed - means this release was offered once;
+          # a second run must not open a duplicate or reopen one a human closed.
+          pkg="${WD#./}"; pkg="${pkg%/}"; pkg="${pkg//\//-}"
+          branch="chore/foundry-scripts-$TAG"
+          if [ -n "$pkg" ] && [ "$pkg" != "." ]; then branch="$branch-$pkg"; fi
+          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+            echo "branch $branch exists - the $TAG bump is already open"; exit 0
+          fi
+          if [ -n "$(gh pr list --head "$branch" --state all --json number --jq '.[].number')" ]; then
+            echo "a PR for $branch already exists - not offering $TAG again"; exit 0
+          fi
+          if [ -n "$APP_SLUG" ]; then
+            bot="$APP_SLUG[bot]"
+            bot_id=$(gh api "/users/$bot" --jq .id)
+            note="Opened by the $APP_SLUG App, so the checks run without approval."
+          else
+            bot="github-actions[bot]"
+            bot_id=41898282
+            note="Opened with GITHUB_TOKEN, so the checks wait for one approval (Actions tab). Set app_client_id to skip that."
+          fi
+          git config user.name "$bot"
+          git config user.email "$bot_id+$bot@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add "$path"
+          git commit -m "chore(deps): bump Foundry scripts to $TAG"
+          git push -u origin "$branch"
+          gh pr create --base "$BASE_BRANCH" --head "$branch" \
+            --title "chore(deps): bump Foundry scripts to $TAG" \
+            --body "Moves \`FOUNDRY_SCRIPTS_REF\` in \`$path\` to Foundry [$TAG](https://github.com/CMaintz/foundry/releases/tag/$TAG), with the sha256 lines from Foundry's template at that tag. The task bodies and gate scripts come from that release from now on; read its notes for what changed. ruleset-guard checks the digests against the tag, so no label is needed. $note"

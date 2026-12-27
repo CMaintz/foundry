@@ -38,6 +38,7 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from datetime import datetime
 
@@ -362,6 +363,66 @@ def signoff(events, labels, head_time):
             last[e["name"]] = max(at, last.get(e["name"], at))
     valid = [lb for lb in labels if lb in last and last[lb] > head]
     return valid, [lb for lb in labels if lb not in valid]
+
+
+# The Foundry scripts pin in a consumer's mise.toml: FOUNDRY_SCRIPTS_REF plus the
+# "<script> <sha256>" lines of setup:foundry-scripts. The digests, not the ref, are what make
+# the fetched scripts (the task bodies included) trusted, so the only source for new ones
+# is Foundry's own template at a release tag. foundry-bump writes a bump from these helpers.
+FOUNDRY_URL = "https://github.com/CMaintz/foundry"
+_RELEASE = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
+_DIGEST_LINE = re.compile(r"[\w./-]+ [0-9a-f]{64}")
+_REF_LINE = re.compile(r'FOUNDRY_SCRIPTS_REF = "[^"]*"')
+_STACK = re.compile(r"[a-z]+")
+
+
+def release(ref):
+    """(major, minor, patch) for a vX.Y.Z release tag, else None (a branch, a SHA, the vN alias)."""
+    m = _RELEASE.fullmatch(ref) if isinstance(ref, str) else None
+    return tuple(int(g) for g in m.groups()) if m else None
+
+
+def pin_block(text):
+    """(the file's lines with its pin blanked, {script: sha256} in file order).
+
+    Raises ValueError unless the digest lines form one contiguous block and the file has one
+    FOUNDRY_SCRIPTS_REF line. Both are blanked to markers in the returned lines, so two files
+    whose blanked lines are equal differ in nothing but the pin; a digest-shaped line moved
+    anywhere else shows up there as an edit.
+    """
+    lines = text.replace("\r\n", "\n").split("\n")
+    idx = [i for i, ln in enumerate(lines) if _DIGEST_LINE.fullmatch(ln)]
+    if not idx or idx != list(range(idx[0], idx[-1] + 1)):
+        raise ValueError("the sha256 lines are not one contiguous block")
+    digests = dict(ln.split(" ") for ln in lines[idx[0] : idx[-1] + 1])
+    if len(digests) != len(idx):
+        raise ValueError("a script is listed twice")
+    rest = [*lines[: idx[0]], "<sha256 lines>", *lines[idx[-1] + 1 :]]
+    refs = [i for i, ln in enumerate(rest) if _REF_LINE.fullmatch(ln)]
+    if len(refs) != 1:
+        raise ValueError("expected exactly one FOUNDRY_SCRIPTS_REF line")
+    rest[refs[0]] = "<FOUNDRY_SCRIPTS_REF>"
+    return rest, digests
+
+
+def fetch_template(tag, stack, url=FOUNDRY_URL):
+    """mise/<stack>.toml at Foundry's refs/tags/<tag>. Raises on any failure.
+
+    Fetching the tag ref, rather than a raw URL that resolves branches too, is what proves
+    the ref is a tag: a branch of the same name cannot answer.
+    """
+    if not release(tag) or not _STACK.fullmatch(stack):
+        raise ValueError(f"refusing to fetch {stack!r} at {tag!r}")
+    with tempfile.TemporaryDirectory() as d:
+
+        def git(*args):
+            return subprocess.run(
+                ["git", "-C", d, *args], capture_output=True, text=True, check=True, timeout=300
+            ).stdout
+
+        git("init", "-q")
+        git("fetch", "-q", "--depth=1", "--no-tags", url, f"refs/tags/{tag}:refs/tags/{tag}")
+        return git("show", f"refs/tags/{tag}:mise/{stack}.toml")
 
 
 _KINDS = {

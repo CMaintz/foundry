@@ -374,6 +374,28 @@ jobs:
 YAML
 }
 
+gen_bump() { # <dir...> - the daily Foundry pin bump, one job per package, to stdout
+  local dir job
+  cat <<'YAML'
+name: foundry-bump
+on:
+  workflow_dispatch: {}
+  schedule:
+    - cron: '30 6 * * *'   # daily: one PR per new Foundry release, none when current
+jobs:
+YAML
+  for dir in "$@"; do
+    job=bump; if [ "$dir" != "." ]; then job="bump-$(mono_jobid "$dir")"; fi
+    cat <<YAML
+  $job:
+    uses: $REPO/.github/workflows/foundry-bump.yml@$REF
+    with:
+      working_directory: "$dir"
+    permissions: { contents: write, pull-requests: write }
+YAML
+  done
+}
+
 gen_mono_gate_pkg() { # <stack> <dir> - one per-package facade call, path-filtered
   local stack="$1" dir="$2" jobid; jobid="$(mono_jobid "$dir")"
   cat <<YAML
@@ -514,6 +536,8 @@ if [ "${1:-}" = "--mono" ]; then
   gen_mono_gate "${PAIRS[@]}" | write ".github/workflows/gate.yml"
   emit_security_and_ratchet
   gen_mono_bootstrap "${PAIRS[@]}" | write ".github/workflows/bootstrap.yml"
+  dirs=(); for pair in "${PAIRS[@]}"; do dirs+=("${pair#*:}"); done
+  gen_bump "${dirs[@]}" | write ".github/workflows/foundry-bump.yml"
   MONO_NOTE="Monorepo: the required check is a bare \`gate-ok\` (a top-level job, so no
 \`caller /\` prefix - unlike the single-stack \`gate / gate-ok\`). To change the package
 set later, delete the generated .github/workflows/gate.yml + bootstrap.yml (they are
@@ -529,6 +553,7 @@ else
   emit_single_gate "$STACK" "$WD"
   emit_security_and_ratchet
   if [ -n "$R_PLUGIN" ]; then emit_single_bootstrap "$R_PLUGIN" "$WD"; fi
+  gen_bump "$WD" | write ".github/workflows/foundry-bump.yml"
   if [ -n "$R_CI" ]; then
     print_next_steps "gate / gate-ok"
   else

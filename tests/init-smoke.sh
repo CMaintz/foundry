@@ -29,7 +29,8 @@ for stack in "${STACKS[@]}"; do
     bash "$ROOT/scripts/foundry-init.sh" "$stack" > first.log 2>&1 || { cat first.log; fail "init exited non-zero"; }
 
     expected=(mise.toml .habit-hooks/config.toml .gitleaks.toml renovate.json
-      .github/workflows/gate.yml .github/workflows/security.yml .github/workflows/ratchet.yml)
+      .github/workflows/gate.yml .github/workflows/security.yml .github/workflows/ratchet.yml
+      .github/workflows/foundry-bump.yml)
     case "$stack" in
       ts) expected+=(tsconfig.json .jscpd.json .prettierrc.json .github/workflows/bootstrap.yml) ;;
       java) expected+=(pmd/ruleset.xml config/pmd/no-var.xml .jscpd.json .github/workflows/bootstrap.yml) ;;
@@ -50,6 +51,8 @@ for stack in "${STACKS[@]}"; do
       python3 -c 'import tomllib; tomllib.load(open("ruff.toml", "rb"))' || fail "ruff.toml does not parse"
     fi
     grep -q '@v0.0.0-smoke' .github/workflows/security.yml || fail "workflows not pinned to FOUNDRY_REF"
+    grep -q 'workflows/foundry-bump.yml@v0.0.0-smoke' .github/workflows/foundry-bump.yml \
+      || fail "foundry-bump.yml does not call the pinned bump workflow"
 
     # Facade stacks get a gate.yml that pins the gate.yml facade + passes `stack`; only
     # kotlin (no reusable workflow yet) gets the inline `mise run gate`.
@@ -126,8 +129,11 @@ dir="$(mktemp -d)"
     frontend/.habit-hooks/config.toml backend/pmd/ruleset.xml frontend/tsconfig.json
     .gitleaks.toml renovate.json
     .github/workflows/gate.yml .github/workflows/security.yml
-    .github/workflows/ratchet.yml .github/workflows/bootstrap.yml)
+    .github/workflows/ratchet.yml .github/workflows/bootstrap.yml .github/workflows/foundry-bump.yml)
   for f in "${expected[@]}"; do [ -s "$f" ] || fail "missing or empty: $f"; done
+  for needle in 'working_directory: "backend"' 'working_directory: "frontend"'; do
+    grep -qF "$needle" .github/workflows/foundry-bump.yml || fail "mono foundry-bump.yml missing: $needle"
+  done
 
   g=.github/workflows/gate.yml
   for needle in 'changes.yml@v0.0.0-smoke' 'working_directory: backend' \
