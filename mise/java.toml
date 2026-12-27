@@ -133,6 +133,15 @@ dst="$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF"
 base="https://raw.githubusercontent.com/CMaintz/foundry/$FOUNDRY_SCRIPTS_REF"
 # sha256sum ships with Linux and Git Bash; macOS has only shasum.
 digest() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+# Retry what a CDN hiccup looks like: --retry covers a 503 or a timeout, and
+# --retry-all-errors (curl 7.71+) a reset connection too. An older curl rejects that flag,
+# so it is passed only when this curl lists it.
+set -- --retry 3 --retry-delay 2
+old_curl=""
+case "$(curl --help all 2>/dev/null; curl --help 2>/dev/null)" in
+  *--retry-all-errors*) set -- "$@" --retry-all-errors ;;
+  *) old_curl=" (this curl has no --retry-all-errors, so a reset connection was not retried; curl 7.71+ retries it)" ;;
+esac
 mkdir -p "$dst"
 while read -r s want; do
   [ -n "$s" ] || continue
@@ -142,11 +151,24 @@ while read -r s want; do
   # A per-run temp file, moved into place only once verified: concurrent runs (parallel
   # worktrees share $HOME) never write into each other's download or expose a partial one.
   tmp=$(mktemp "$dst/.$f.XXXXXX")
-  # Retry what a CDN hiccup looks like (a 503, a reset); --retry-all-errors because plain
-  # --retry skips HTTP errors. A retried download is still digest-checked below.
-  if ! curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors "$base/$src" -o "$tmp"; then
+  # No --fail, so a 404 (the script is not at that ref) is told apart from a network
+  # failure. A retried download is still digest-checked below.
+  if ! code=$(curl -sSL "$@" -w '%{http_code}' "$base/$src" -o "$tmp"); then
     rm -f "$tmp"
-    echo "setup:foundry-scripts: cannot fetch $s at $FOUNDRY_SCRIPTS_REF (network needed once per ref)" >&2
+    echo "setup:foundry-scripts: cannot reach $base to fetch $s (network needed once per ref)$old_curl" >&2
+    exit 1
+  fi
+  if [ "$code" = 404 ]; then
+    rm -f "$tmp"
+    echo "setup:foundry-scripts: $s not found at $FOUNDRY_SCRIPTS_REF: the pin predates it." >&2
+    echo "  This template lists a script that ref does not ship. Move FOUNDRY_SCRIPTS_REF and its" >&2
+    echo "  digest lines to a Foundry release that has it (the foundry-bump PR does)." >&2
+    exit 1
+  fi
+  # A file:// base (a local mirror) reports 000 for a file it served.
+  if [ "$code" != 200 ] && [ "$code" != 000 ]; then
+    rm -f "$tmp"
+    echo "setup:foundry-scripts: fetching $s at $FOUNDRY_SCRIPTS_REF got HTTP $code$old_curl" >&2
     exit 1
   fi
   got=$(digest "$tmp")
