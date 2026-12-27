@@ -129,3 +129,38 @@ def test_setup_pmd_fails_when_the_download_fails(tmp_path):
     r, dst = pmd_setup(tmp_path, "exit 22\n")
     assert r.returncode != 0
     assert not dst.exists()
+
+
+def fake_pmd_zip(tmp_path):
+    import hashlib
+    import zipfile
+    z = tmp_path / "pmd.zip"
+    with zipfile.ZipFile(z, "w") as f:
+        f.writestr("pmd-bin-7.27.0/bin/pmd", "#!/bin/sh\n")
+    return z, hashlib.sha256(z.read_bytes()).hexdigest()
+
+
+SERVE = 'while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; *) shift ;; esac; done\ncp "{}" "$out"\n'
+
+
+def test_setup_pmd_installs_a_download_matching_its_digest(tmp_path):
+    z, sha = fake_pmd_zip(tmp_path)
+    r, dst = pmd_setup(tmp_path, SERVE.format(z.as_posix()), PMD_SHA256=sha)
+    assert r.returncode == 0, r.stderr
+    assert (dst / "bin" / "pmd").exists()
+
+
+def test_setup_pmd_refuses_a_download_not_matching_its_digest(tmp_path):
+    # A swapped release asset or a proxy page must not land on PATH as PMD.
+    z, _ = fake_pmd_zip(tmp_path)
+    r, dst = pmd_setup(tmp_path, SERVE.format(z.as_posix()))
+    assert r.returncode != 0
+    assert "sha256" in r.stderr
+    assert not dst.exists()
+
+
+def test_setup_pmd_refuses_a_version_with_no_known_digest(tmp_path):
+    z, _ = fake_pmd_zip(tmp_path)
+    r, _ = pmd_setup(tmp_path, SERVE.format(z.as_posix()), PMD_VERSION="7.0.0")
+    assert r.returncode != 0
+    assert "PMD_SHA256" in r.stderr
