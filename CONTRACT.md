@@ -35,6 +35,8 @@ A repo may define additional `mise` tasks beyond the six (e.g. `spotbugs`, `nova
 
 **Pin everything.** Toolchain versions in `[tools]`. CI actions by commit SHA. The version of any tool an action installs on your behalf - pinning the action alone is not enough.
 
+**A verb's body may come from upstream, pinned.** A repo may have a verb run a body it fetches at a pinned ref and verifies by digest (Foundry's `foundry-task`) instead of writing the commands in its `mise.toml`. The verb still exists in the repo and keeps its contract; moving the pin is how the body changes, and a pin may only move to a release whose digests it carries.
+
 **Accepted debt lives in a baseline file that may only shrink.** `eslint-suppressions.json`, `.habit-hooks/snooze.json`, coverage thresholds. These are committed. They are never hand-edited, never regenerated wholesale to make a build pass, and never deleted.
 
 **Never weaken a rule to pass it.** Disabling a lint rule, lowering a threshold, or growing a suppression baseline is a deliberate decision that gets its own pull request. CI enforces this: a PR touching both the ruleset and production source fails `ruleset-guard` unless a human applies the `ruleset-change` label.

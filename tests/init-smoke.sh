@@ -16,6 +16,16 @@ export FOUNDRY_RAW="file://$ROOT" FOUNDRY_REF="v0.0.0-smoke"
 
 fail() { echo "FAIL [$stack]: $*" >&2; exit 1; }
 
+# The foundry-task layout: one-line verbs that run the cached, digest-checked bodies for
+# the stack, so a pin bump alone updates them.
+check_layout() { # <mise.toml> <stack>
+  grep -qxF "FOUNDRY_STACK = \"$2\"" "$1" || fail "$1 does not set FOUNDRY_STACK = $2"
+  grep -qE '^foundry-task [0-9a-f]{64}$' "$1" || fail "$1 does not fetch foundry-task"
+  for verb in fix lint typecheck test audit; do
+    grep -qF "/foundry-task\" $verb'" "$1" || fail "$1: $verb does not run foundry-task"
+  done
+}
+
 snapshot() { find . -path ./.git -prune -o -type f ! -name '*.log' -print0 | sort -z | xargs -0 sha256sum; }
 
 for stack in "${STACKS[@]}"; do
@@ -61,6 +71,8 @@ for stack in "${STACKS[@]}"; do
       *) grep -q 'workflows/gate.yml@v0.0.0-smoke' .github/workflows/gate.yml || fail "$stack gate.yml does not pin the facade"
          grep -q "stack: \"$stack\"" .github/workflows/gate.yml || fail "$stack gate.yml does not pass stack: $stack" ;;
     esac
+
+    check_layout mise.toml "$stack"
 
     python3 - <<'PY' || fail "a generated config does not parse"
 import json, tomllib
@@ -134,6 +146,9 @@ dir="$(mktemp -d)"
   for needle in 'working_directory: "backend"' 'working_directory: "frontend"'; do
     grep -qF "$needle" .github/workflows/foundry-bump.yml || fail "mono foundry-bump.yml missing: $needle"
   done
+
+  check_layout backend/mise.toml java
+  check_layout frontend/mise.toml ts
 
   g=.github/workflows/gate.yml
   for needle in 'changes.yml@v0.0.0-smoke' 'working_directory: backend' \
