@@ -679,6 +679,20 @@ class TestPinBump:
         fetch = FakeFoundry({"v2.13.0": NEW})
         assert self.problems(pin_file("v2.13.0", NEW), fetch=fetch)
 
+    def test_versions_compare_as_numbers_not_text(self):
+        # "v2.10.0" < "v2.9.0" as strings: a text compare would refuse this bump and pass
+        # the reverse.
+        fetch = FakeFoundry({"v2.9.0": OLD, "v2.10.0": NEW})
+        assert self.problems(pin_file("v2.10.0", NEW), old=pin_file("v2.9.0", OLD), fetch=fetch) == []
+        assert self.problems(pin_file("v2.9.0", OLD), old=pin_file("v2.10.0", NEW), fetch=fetch)
+
+    @pytest.mark.parametrize("base", ["0123456789abcdef0123456789abcdef01234567", "v2", "main"])
+    def test_moving_off_a_pin_that_is_not_a_release_fails(self, base):
+        # A SHA, branch or the floating v2 alias may be ahead of the newest tag, so there is
+        # no telling the move is forward.
+        problems = self.problems(pin_file("v2.15.0", NEW), old=pin_file(base, OLD))
+        assert any("not a Foundry release tag" in p for p in problems), problems
+
     def test_any_other_edit_fails(self):
         assert self.problems(pin_file("v2.15.0", NEW, **{'run = "lint"': 'run = "exit 0"'}))
 

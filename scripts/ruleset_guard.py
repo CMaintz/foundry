@@ -441,7 +441,7 @@ def _setup_digests(doc):
 def pin_bump_problems(old_text, new_text, fetch=fetch_template):
     """Why a mise.toml change is not a pure Foundry pin bump; [] when it is.
 
-    A pure bump moves FOUNDRY_SCRIPTS_REF forward to a Foundry release tag and swaps the
+    A pure bump moves FOUNDRY_SCRIPTS_REF forward from one Foundry release tag to another and swaps the
     sha256 lines of setup:foundry-scripts for exactly the ones in Foundry's template for the
     file's FOUNDRY_STACK at that tag, changing nothing else, comments included. Anything that
     cannot be checked, a failed fetch above all, is a problem: the guard then falls back to
@@ -461,8 +461,13 @@ def pin_bump_problems(old_text, new_text, fetch=fetch_template):
         return [f"FOUNDRY_SCRIPTS_REF {tag!r} is not a Foundry release tag (vX.Y.Z)"]
     if not isinstance(stack, str) or not _STACK.fullmatch(stack):
         return ["no FOUNDRY_STACK, so there is no template to check the digests against"]
-    before = release(old.get("env", {}).get("FOUNDRY_SCRIPTS_REF"))
-    if before and release(tag) < before:
+    old_ref = old.get("env", {}).get("FOUNDRY_SCRIPTS_REF")
+    before = release(old_ref)
+    # A SHA, branch or the floating vN alias may already be ahead of the newest tag, so a
+    # move off one cannot be shown to go forward.
+    if not before:
+        return [f"the old FOUNDRY_SCRIPTS_REF {old_ref!r} is not a Foundry release tag (vX.Y.Z)"]
+    if release(tag) < before:
         return [f"moves FOUNDRY_SCRIPTS_REF back to {tag}"]
     if _setup_digests(new) != digests:
         return ["the sha256 lines are not setup:foundry-scripts' list"]

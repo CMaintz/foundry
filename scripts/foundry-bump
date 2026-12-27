@@ -7,7 +7,8 @@ Rewrites FOUNDRY_SCRIPTS_REF to the newest vX.Y.Z tag in Foundry and replaces th
 lines of setup:foundry-scripts with the ones in Foundry's template for the repo's
 FOUNDRY_STACK at that tag: the digests cut-release.sh wrote for it, which are the only
 trusted source. Nothing else in the file changes. Prints the new tag, or nothing (and
-leaves the file alone) when the repo is already on it.
+leaves the file alone) when the repo is already on it or is pinned to something other than
+a vX.Y.Z tag (a SHA, a branch, the vN alias), which may be ahead of the newest release.
 
 Exit 2, file untouched, when the file is not on the foundry-task layout (no FOUNDRY_STACK)
 or Foundry cannot be read. The pin-bump workflow runs it; ruleset_guard.py, which it
@@ -59,9 +60,15 @@ def main(path):
     if not stack:
         raise ValueError(f"{path} has no FOUNDRY_STACK; move it to the foundry-task layout first (docs/MIGRATION.md)")
     guard.pin_block(text)  # a file whose pin cannot be found is refused before any fetch
+    if not guard.release(current):
+        # A SHA, branch or vN alias pin may be ahead of the newest tag; moving it could go back.
+        print(
+            f"foundry-bump: FOUNDRY_SCRIPTS_REF {current!r} is not a Foundry release tag; leaving it", file=sys.stderr
+        )
+        return
     url = os.environ.get("FOUNDRY_URL", guard.FOUNDRY_URL)
     tag = latest_release(url)
-    if guard.release(current) and guard.release(current) >= guard.release(tag):
+    if guard.release(current) >= guard.release(tag):
         return
     new = bumped(text, tag, guard.fetch_template(tag, stack, url))
     target.write_text(new, encoding="utf-8", newline="\n")

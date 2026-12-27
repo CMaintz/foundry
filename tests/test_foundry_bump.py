@@ -101,3 +101,32 @@ def test_unreachable_foundry_changes_nothing(tmp_path):
     r = run(consumer, tmp_path / "no-such-repo")
     assert r.returncode == 2
     assert consumer.read_text(encoding="utf-8") == pinned("v2.14.0", OLD)
+
+
+@pytest.mark.parametrize("ref", ["0123456789abcdef0123456789abcdef01234567", "v2", "main"])
+def test_a_pin_that_is_not_a_release_is_left_alone(tmp_path, foundry, ref):
+    # A SHA or branch pin may be ahead of the newest tag; moving it would go backwards.
+    consumer = tmp_path / "mise.toml"
+    consumer.write_text(pinned(ref, OLD), encoding="utf-8", newline="\n")
+    r = run(consumer, foundry)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == ""
+    assert "not a Foundry release" in r.stderr
+    assert consumer.read_text(encoding="utf-8") == pinned(ref, OLD)
+
+
+def test_newest_release_is_picked_by_number_not_text(tmp_path):
+    repo = tmp_path / "foundry"
+    (repo / "mise").mkdir(parents=True)
+    git(repo, "init", "-q", "-b", "main")
+    for tag, digests in (("v2.10.0", NEW), ("v2.9.0", OLD)):
+        (repo / "mise" / "ts.toml").write_text(pinned(tag, digests), encoding="utf-8", newline="\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", tag)
+        git(repo, "tag", tag)
+    consumer = tmp_path / "mise.toml"
+    consumer.write_text(pinned("v2.9.0", OLD), encoding="utf-8", newline="\n")
+    r = run(consumer, repo)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "v2.10.0"
+    assert consumer.read_text(encoding="utf-8") == pinned("v2.10.0", NEW)
