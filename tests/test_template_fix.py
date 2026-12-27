@@ -1,19 +1,18 @@
-"""Tests for the ts template's `fix` task and the ESLint suppressions baseline it prunes.
+"""Tests for the ts `fix` body (`foundry-task fix`) and the ESLint suppressions baseline it prunes.
 
 ESLint's --prune-suppressions writes eslint-suppressions.json in its own layout, without a
 final newline, and creates the file when it is missing; other runs exit 2 while the
-baseline holds a stale entry. Each test runs the task's commands with bash in a throwaway
-dir, stopping at the first failure as mise does, with eslint and prettier stubbed: the
-eslint stub behaves as ESLint does, and both stubs log their calls to one file, in order.
+baseline holds a stale entry. Each test runs scripts/foundry-task in a throwaway dir with
+eslint and prettier stubbed: the eslint stub behaves as ESLint does, and both stubs log
+their calls to one file, in order.
 """
 
 import os
 import shutil
 import subprocess
-import tomllib
 from pathlib import Path
 
-MISE = Path(__file__).resolve().parent.parent / "mise"
+TASK = Path(__file__).resolve().parent.parent / "scripts" / "foundry-task"
 BASELINE = "eslint-suppressions.json"
 
 ESLINT = """#!/bin/sh
@@ -41,11 +40,10 @@ def run_fix(tmp_path, files):
         (bin_dir / name).write_text(body, encoding="utf-8")
         (bin_dir / name).chmod(0o755)
     calls = tmp_path / "calls"
-    env = {**os.environ, "CALLS": calls.as_posix(), "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
-    run = tomllib.loads((MISE / "ts.toml").read_text(encoding="utf-8"))["tasks"]["fix"]["run"]
-    for cmd in run if isinstance(run, list) else [run]:
-        r = subprocess.run([shutil.which("bash"), "-c", cmd], cwd=repo, env=env, capture_output=True, text=True)
-        assert r.returncode == 0, r.stdout + r.stderr
+    env = {**os.environ, "CALLS": calls.as_posix(), "FOUNDRY_STACK": "ts",
+           "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    r = subprocess.run([shutil.which("sh"), str(TASK), "fix"], cwd=repo, env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
     return repo, calls.read_text(encoding="utf-8").splitlines()
 
 

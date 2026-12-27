@@ -1,0 +1,503 @@
+#!/bin/sh
+# foundry-task - the bodies of a Foundry repo's verbs and auxiliary tasks.
+#
+#   foundry-task <task>     run <task> for the stack in FOUNDRY_STACK (mise.toml [env])
+#   foundry-task --list     print the tasks FOUNDRY_STACK has
+#
+# A consumer's mise.toml keeps one line per task that calls this script, plus the tool
+# pins and env the bodies read. The bodies ship here instead, fetched and sha256-checked
+# by setup:foundry-scripts at FOUNDRY_SCRIPTS_REF, so a fix to one reaches every repo by
+# moving that pin and its digest lines, not by hand-editing a copy in each repo. A repo
+# that needs a different body replaces its one line in mise.toml with its own.
+#
+# Each step below that was its own entry in a mise `run` array runs in its own subshell
+# through `steps`: a step's `exit 0`, `exec`, `cd`, `trap` or `set --` must end that step
+# only, as it did when mise ran each entry as a separate shell. The steps run as plain
+# statements, never in an `&&` chain or an `if`, because either would switch `set -e`
+# off inside them.
+set -eu
+
+# steps <fn>... - run each function in its own subshell, in order; the first failure ends
+# the task with its exit code, as a failing entry in a mise `run` array does.
+steps() {
+  for s in "$@"; do
+    ( "$s" )
+  done
+}
+
+# Common to every stack ------------------------------------------------------------
+
+# The secret scan covers the working tree as git sees it (tracked and untracked files,
+# minus .gitignore'd ones), so a key is caught before it is committed. It copies that
+# tree out through a throwaway index rather than running `gitleaks dir .` directly,
+# which would also read ignored dependency trees (.venv, vendor/, build output) whose
+# bundled example keys fail the gate on day one. The repo-root .gitleaks.toml is passed
+# explicitly because a package-level mise.toml runs from the package dir, where gitleaks
+# would not find it. SAST stays in CI (security.yml).
+secrets() {
+  root=$(git rev-parse --show-toplevel)
+  prefix=$(git rev-parse --show-prefix)
+  set --
+  if [ -f "$root/.gitleaks.toml" ]; then set -- --config "$root/.gitleaks.toml"; fi
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  idx=$(git rev-parse --git-path index)
+  if [ -f "$idx" ]; then cp "$idx" "$tmp/index"; fi
+  GIT_INDEX_FILE="$tmp/index" git -c core.safecrlf=false add -A -- .
+  GIT_INDEX_FILE="$tmp/index" git checkout-index -a --prefix="$tmp/tree/"
+  cd "$tmp/tree/$prefix"
+  gitleaks dir --no-banner --redact "$@" .
+}
+
+# Provision the pinned habit-hooks (core + language plugin, same version) into a
+# per-plugin venv, so a multi-stack machine never reuses another repo's venv (wrong
+# plugin). Runs via the postinstall hook on `mise install`; no-ops on a warm install.
+# Python candidates are $@ then python3/python; extra pip specs come from HH_EXTRA.
+setup_habit_hooks() {
+  dst="$HOME/.local/opt/$HABIT_HOOKS_PLUGIN-$HABIT_HOOKS_VERSION"
+  py=""
+  for c in "$@" python3 python; do
+    if [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 && "$c" --version >/dev/null 2>&1; then py="$c"; break; fi
+  done
+  if [ -z "$py" ]; then echo "setup:habit-hooks: no working python3/python on PATH; skipping (install Python to run smells)"; exit 0; fi
+  bin="$dst/bin"; [ -d "$bin" ] || bin="$dst/Scripts"
+  if "$bin/habit-hooks" --version >/dev/null 2>&1; then exit 0; fi
+  echo "Installing $HABIT_HOOKS_PLUGIN + habit-hooks $HABIT_HOOKS_VERSION -> $dst"
+  rm -rf "$dst"
+  "$py" -m venv "$dst"
+  bin="$dst/bin"; [ -d "$bin" ] || bin="$dst/Scripts"
+  # HH_EXTRA is unquoted on purpose: empty adds nothing, set adds one spec (no spaces).
+  # shellcheck disable=SC2086
+  "$bin/pip" install --disable-pip-version-check "habit-hooks==$HABIT_HOOKS_VERSION" "$HABIT_HOOKS_PLUGIN==$HABIT_HOOKS_VERSION" ${HH_EXTRA:-}
+}
+
+# Structural smells on files changed since the ratchet base (FOUNDRY_BASE_REF, default
+# origin/main; CI sets the PR base SHA) - unchanged files are already covered by the
+# snooze baseline. The same check CI's habits job runs, so `gate` is the same oracle
+# locally and in CI. It calls the pinned venv binary by its full path, not `habit-hooks`
+# from PATH: mise appends _.path, so an unpinned global install would otherwise shadow
+# the pin. Degrades gracefully: skip with no .habit-hooks config or snooze baseline, or an
+# unresolvable base. It only FAILS hard when a config + baseline exist but the pinned
+# habit-hooks is missing - a broken setup (run `mise install`), and CONTRACT says
+# divergence is a bug, not a thing to skip.
+# $1 = "counts" runs it through foundry-smells, which tees the sensor JSON to write
+# per-smell counts for loop-report; the gate decision is identical.
+smells() {
+  dst="$HOME/.local/opt/$HABIT_HOOKS_PLUGIN-$HABIT_HOOKS_VERSION"
+  hh="$dst/bin/habit-hooks"; [ -x "$hh" ] || hh="$dst/Scripts/habit-hooks.exe"
+  if [ ! -f .habit-hooks/config.toml ]; then echo "smells: no .habit-hooks/config.toml; skipping"; exit 0; fi
+  if [ ! -f .habit-hooks/snooze.json ]; then m="smells: no snooze baseline yet (run bootstrap); structural smells are NOT being checked"; echo "$m"; if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::warning::$m"; fi; exit 0; fi
+  mb=$(git merge-base "${FOUNDRY_BASE_REF:-origin/main}" HEAD 2>/dev/null || true)
+  if [ -z "$mb" ]; then echo "smells: cannot resolve base '${FOUNDRY_BASE_REF:-origin/main}'; skipping"; exit 0; fi
+  [ -x "$hh" ] || { echo "smells: pinned habit-hooks not found at $dst (run 'mise install')" >&2; exit 1; }
+  echo "smells: $("$hh" --version) --branch base=$mb"
+  if [ "${1:-}" = counts ]; then exec foundry-smells "$hh" --branch "$mb"; fi
+  exec "$hh" --branch "$mb"
+}
+
+# test:flaky for a single report file: run the suite writing <report> (the command's own
+# exit is ignored, so the gate decision comes from foundry-flaky, not the runner), then
+# let foundry-flaky drop QUARANTINED flakes (flaky-baseline.json) while still printing
+# them - a real failure still fails. No report means the suite never ran, which must fail
+# rather than gate green on absent results. $1 = report, $2 = its format, $3 = what a
+# missing one means, the rest = the test command.
+flaky_report() {
+  rep="$1" format="$2" why="$3"; shift 3
+  mkdir -p .foundry
+  rm -f "$rep"
+  "$@" || true
+  [ -f "$rep" ] || { echo "test:flaky: no $format report at $rep - $why; not gating on absent results." >&2; exit 1; }
+  foundry-flaky gate "$rep" flaky-baseline.json
+}
+
+# test:flaky over Gradle's per-class JUnit XML dir. The dir is cleared first: `|| true`
+# swallows a compile failure too, and Gradle leaves per-class files behind, so stale XML
+# could otherwise pass the glob and gate green on old results. A repo that redirects
+# junitXml via reports.junitXml.outputLocation must point this at its real location.
+# $1 = the line explaining a missing report.
+flaky_gradle() {
+  dir="build/test-results/test"
+  rm -rf "$dir"
+  ./gradlew test || true
+  if ! ls "$dir"/*.xml >/dev/null 2>&1; then
+    printf '%s\n' "test:flaky: no JUnit XML under $dir - the suite did not run (compile error?)$1" >&2
+    exit 1
+  fi
+  foundry-flaky gate "$dir" flaky-baseline.json
+}
+
+# TypeScript ---------------------------------------------------------------------
+
+# The prune pass drops suppressions whose violation no longer exists, which is what makes
+# the baseline a one-way ratchet: fix an `any`, and it can never be silently re-suppressed.
+# ESLint writes the baseline in its own layout with no final newline, after prettier has
+# run, and creates an empty one when the repo has none; either fails the next
+# `prettier --check`. So prune only an existing baseline, then format it.
+ts_fix_format() { prettier --write .; }
+# Without the flag, a suppression the fix made stale exits 2 and the task stops here, so
+# the prune below never ran and the baseline never shrank.
+ts_fix_eslint() { eslint . --fix --pass-on-unpruned-suppressions; }
+ts_fix_prune() {
+  if [ -f eslint-suppressions.json ]; then
+    eslint . --prune-suppressions
+    prettier --write eslint-suppressions.json
+  fi
+}
+
+# Fails on new violations AND on stale suppressions, so the baseline cannot rot.
+# eslint-suppressions.json holds the accepted debt - it is committed, and it may only ever
+# shrink. prettier --check fails on any unformatted file, so drift can't reach main and
+# later leak into an unrelated branch through `mise run fix`.
+# Honours FOUNDRY_SINCE: when set (in-loop Stop hook, pre-push) it is a git ref (empty =
+# origin/main) and the checks run on files changed since its merge-base with HEAD; unset
+# (CI, the final gate) they run whole-tree. Both checks are file-local, so scoping is safe
+# because whole-tree CI is the authoritative backstop; an unresolvable ref falls back to
+# whole-tree, never skips. See designs/changed-scope-gate.md. prettier gets every changed
+# file (--ignore-unknown skips types it can't format), eslint only the JS/TS ones.
+# --relative because a monorepo package's mise.toml runs from the package dir, where
+# repo-root paths name nothing. `xargs -0` rather than `-d`, which BSD/macOS lacks.
+ts_lint_style() {
+  whole() { eslint .; prettier --check .; }
+  if [ -z "${FOUNDRY_SINCE+x}" ]; then whole; exit 0; fi
+  base="${FOUNDRY_SINCE:-origin/main}"
+  mb=$(git merge-base "$base" HEAD 2>/dev/null || true)
+  if [ -z "$mb" ]; then echo "changed-scope lint: cannot resolve '$base'; whole-tree"; whole; exit 0; fi
+  changed=$(git diff --name-only --relative --diff-filter=ACMR "$mb" 2>/dev/null || true)
+  untracked=$(git ls-files --others --exclude-standard 2>/dev/null || true)
+  files=$(printf '%s\n%s\n' "$changed" "$untracked" | sort -u | sed '/^$/d')
+  if [ -z "$files" ]; then echo "changed-scope lint: nothing changed since $mb"; exit 0; fi
+  js=$(printf '%s\n' "$files" | grep -E '\.(ts|tsx|js|cjs|mjs)$' || true)
+  if [ -n "$js" ]; then printf '%s\n' "$js" | tr '\n' '\0' | xargs -0 eslint; fi
+  printf '%s\n' "$files" | tr '\n' '\0' | xargs -0 prettier --check --ignore-unknown
+}
+run_smells() { mise run smells; }
+
+# A pure check when the tsconfigs set noEmit. Without a tsconfig, framework checkers
+# (astro check, vue-tsc) still exit 0 after checking only their own file types, so plain
+# .ts files and tests are never type-checked; hence the guard. Deno code (Supabase Edge
+# Functions, Deno scripts) is outside the tsconfig program, so it is checked with
+# `deno check` over FOUNDRY_DENO_PATHS; Deno code found with that unset fails rather than
+# silently going unchecked. A repo on a framework checker replaces this task's line.
+ts_typecheck() {
+  if [ ! -f tsconfig.json ]; then
+    echo "typecheck: no tsconfig.json in $(pwd), so no TypeScript would be checked." >&2
+    echo "  Copy presets/typecheck/tsconfig.json from Foundry (or extend your framework's strict preset)." >&2
+    exit 1
+  fi
+  tsc -b
+  if [ -n "${FOUNDRY_DENO_PATHS:-}" ]; then
+    # Unquoted on purpose: a space-separated list of directories/files.
+    # shellcheck disable=SC2086
+    exec deno check $FOUNDRY_DENO_PATHS
+  fi
+  deno_code=$(git ls-files -- 'supabase/functions/*.ts' '*deno.json' '*deno.jsonc' 2>/dev/null | head -n 1)
+  if [ -n "$deno_code" ]; then
+    echo "typecheck: Deno code found ($deno_code) but FOUNDRY_DENO_PATHS is unset, so it is not type-checked." >&2
+    echo "  Set FOUNDRY_DENO_PATHS in mise.toml [env] (e.g. \"supabase/functions\") and pin deno in [tools]." >&2
+    exit 1
+  fi
+}
+
+# FOUNDRY_SINCE unset (CI / final gate): full suite + coverage floor - the oracle.
+# FOUNDRY_SINCE set (in-loop / pre-push): only tests affected by the changeset, via
+# vitest's module graph, and WITHOUT the coverage floor - coverage is a whole-tree
+# property, so it's enforced on the unset path only. Unresolvable ref = full suite.
+ts_test() {
+  if [ -z "${FOUNDRY_SINCE+x}" ]; then exec vitest run --coverage; fi
+  base="${FOUNDRY_SINCE:-origin/main}"
+  mb=$(git merge-base "$base" HEAD 2>/dev/null || true)
+  if [ -z "$mb" ]; then echo "changed-scope test: cannot resolve '$base'; full suite"; exec vitest run --coverage; fi
+  exec vitest run --changed "$mb"
+}
+
+# Ratcheted npm audit: fails on any critical NOT in .audit-allowlist.json, and on stale
+# allowlist entries, so accepted CVE debt can only shrink. With no allowlist file it
+# behaves like plain `npm audit --audit-level=critical`. The ratchet script sits beside
+# this one in the scripts cache; it is addressed through $HOME in plain shell because on
+# Windows a templated path carries backslashes the shell would strip.
+ts_npm_audit() {
+  npm audit --json | node "$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/npm-audit-ratchet.mjs" --level=critical --allowlist=.audit-allowlist.json
+}
+
+# Architecture fitness via dependency-cruiser: your layer map + no cycles. Whole-graph,
+# so never changed-scoped. See presets/arch/SETUP.md.
+ts_arch() {
+  cfg=".dependency-cruiser.cjs"
+  base=".dependency-cruiser-known-violations.json"
+  if [ ! -f "$cfg" ]; then echo "arch: no $cfg yet - copy presets/arch/ and fill your layer map"; exit 0; fi
+  if [ -f "$base" ]; then
+    exec depcruise src --config "$cfg" --ignore-known "$base"
+  fi
+  exec depcruise src --config "$cfg"
+}
+
+ts_flaky() {
+  mkdir -p .foundry
+  rep=".foundry/vitest-report.json"
+  rm -f "$rep"
+  vitest run --reporter=json --outputFile="$rep" || true
+  [ -f "$rep" ] || { echo "test:flaky: no vitest report at $rep - the run died before its reporter wrote (config error?); not gating on absent results." >&2; exit 1; }
+  foundry-flaky gate "$rep" flaky-baseline.json
+}
+
+# Python -------------------------------------------------------------------------
+
+# Create the project .venv and install the pinned mypy/pytest/pip-audit/deptry (+ the
+# project's own deps). They are not [tools] entries because pytest must import the project
+# and pip-audit must audit THIS project's environment. Idempotent: a stamp of the versions
+# and the project's manifests skips the reinstall when nothing changed, and a changed
+# dependency list reinstalls instead of leaving a stale .venv.
+py_setup_pytools() {
+  # The pinned interpreter, by absolute path: on Windows, Git Bash can put a system Python
+  # (C:\PythonXY) ahead of mise's on PATH, and a bare `python` would build the .venv on the
+  # wrong version - local and CI would then disagree.
+  base=$(mise which python 2>/dev/null || command -v python3 || command -v python)
+  stamp=".venv/.foundry-pytools"
+  manifests=$(cat pyproject.toml setup.py setup.cfg requirements.txt 2>/dev/null | cksum | cut -d' ' -f1)
+  # import-linter backs the OPT-IN `arch` task, so it is installed only once the repo has
+  # adopted arch - a non-adopting repo neither pays the install nor audits it. Folding the
+  # resolved spec into `want` means adding .importlinter later triggers the reinstall.
+  arch_pkg=""
+  if [ -f .importlinter ] || grep -q '^\[importlinter\]' setup.cfg 2>/dev/null || grep -q '^\[tool\.importlinter\]' pyproject.toml 2>/dev/null; then
+    arch_pkg="import-linter==$IMPORT_LINTER_VERSION"
+  fi
+  want="$("$base" --version 2>&1) $MYPY_VERSION $PYTEST_VERSION $PYTEST_COV_VERSION $PIP_AUDIT_VERSION $DEPTRY_VERSION ${arch_pkg:-no-arch} $manifests"
+  if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ]; then exit 0; fi
+  "$base" -m venv --clear .venv  # --clear: a changed Python pin rebuilds, not layers
+  py=".venv/bin/python"; [ -x "$py" ] || py=".venv/Scripts/python.exe"  # Scripts on Windows
+  "$py" -m pip install --disable-pip-version-check --quiet --upgrade pip
+  # $arch_pkg is unquoted on purpose: empty => nothing added; set => one token (no spaces).
+  # shellcheck disable=SC2086
+  "$py" -m pip install --disable-pip-version-check --quiet \
+    "mypy==$MYPY_VERSION" "pytest==$PYTEST_VERSION" "pytest-cov==$PYTEST_COV_VERSION" "pip-audit==$PIP_AUDIT_VERSION" "deptry==$DEPTRY_VERSION" $arch_pkg
+  # Make the project importable so pytest/mypy see its code and deps: editable if it is a
+  # package (a pyproject.toml that only holds tool config is not), plus requirements.txt
+  # when present. A failed install fails the task and writes no stamp, so it is retried
+  # instead of leaving a half-provisioned .venv that the gate would misreport.
+  if [ -f setup.py ] || [ -f setup.cfg ] || grep -qE '^\[(project|build-system)\]' pyproject.toml 2>/dev/null; then
+    "$py" -m pip install --disable-pip-version-check --quiet -e .
+  fi
+  if [ -f requirements.txt ]; then
+    "$py" -m pip install --disable-pip-version-check --quiet -r requirements.txt
+  fi
+  echo "$want" > "$stamp"
+}
+
+# The pinned interpreter first (see setup:pytools), then whatever is on PATH.
+py_setup_habit_hooks() { setup_habit_hooks "$(mise which python 2>/dev/null || true)"; }
+
+# Architecture fitness via import-linter (`lint-imports`), installed into the project
+# .venv by setup:pytools once a config exists. Whole-graph, so never changed-scoped.
+py_arch() {
+  if [ ! -f .importlinter ] \
+     && ! grep -q '^\[importlinter\]' setup.cfg 2>/dev/null \
+     && ! grep -q '^\[tool\.importlinter\]' pyproject.toml 2>/dev/null; then
+    echo "arch: no import-linter config yet - copy presets/arch/importlinter.ini to .importlinter and fill your layers"
+    exit 0
+  fi
+  exec lint-imports
+}
+
+py_fix_check() { ruff check --fix .; }
+py_fix_format() { ruff format .; }
+# ruff is the hard style/correctness/format gate; the structural smells are owned by the
+# habit-hooks python sensor (run via `mise run smells`) and ratcheted against the snooze
+# baseline. ruff ignores .venv by default.
+py_lint_check() { ruff check .; }
+py_lint_format() { ruff format --check .; }
+
+# Scope: a `files` list under [tool.mypy] (pyproject.toml) or [mypy] (mypy.ini /
+# .mypy.ini / setup.cfg) wins, so bare `mypy` runs; an explicit `.` would override that
+# list, so it is passed only when none is configured. The fallback walk excludes the
+# project .venv (mypy, unlike ruff/pytest, does not skip it) and the vendored
+# scripts/ruleset_guard.py, which is untyped and fails `strict = true`.
+py_typecheck() {
+  has_files() { [ -f "$1" ] && awk -v sec="$2" '/^\[/ { s = ($0 == sec) } s && /^[[:space:]]*files[[:space:]]*=/ { f = 1 } END { exit !f }' "$1"; }
+  if has_files pyproject.toml '[tool.mypy]' || has_files mypy.ini '[mypy]' || has_files .mypy.ini '[mypy]' || has_files setup.cfg '[mypy]'; then
+    mypy
+  else
+    # `.` stands in for the path separator: mypy matches native paths (backslashes on Windows).
+    mypy --exclude '(^|.)(\.venv.|scripts.ruleset_guard\.py$)' .
+  fi
+}
+
+# pytest skips .venv by default (norecursedirs covers dot-dirs).
+py_test() { pytest --cov --cov-fail-under="${FOUNDRY_COV_MIN:-90}"; }
+# --skip-editable: the editable project itself has no release to match.
+py_pip_audit() { pip-audit --skip-editable; }
+py_flaky() {
+  flaky_report .foundry/pytest-junit.xml JUnit "the suite did not run (collection error?)" \
+    pytest --cov --cov-fail-under="${FOUNDRY_COV_MIN:-90}" --junit-xml=.foundry/pytest-junit.xml
+}
+
+# PHP ----------------------------------------------------------------------------
+
+php_fix() { vendor/bin/php-cs-fixer fix; }
+php_phpcs() { vendor/bin/phpcs; }
+php_typecheck() { vendor/bin/phpstan analyse; }
+php_test() { vendor/bin/phpunit; }
+php_composer_audit() { composer audit; }
+php_flaky() {
+  flaky_report .foundry/phpunit-junit.xml JUnit "the suite did not run" \
+    vendor/bin/phpunit --log-junit .foundry/phpunit-junit.xml
+}
+
+# Java (Gradle) ------------------------------------------------------------------
+
+# PMD is a JVM app whose release asset has no OS in its name, so it can't be a clean
+# [tools] entry; this installs the PMD_VERSION pin idempotently.
+java_setup_pmd() {
+  # Deliberately without set -eu, as it has always run: changing that is its own fix.
+  set +eu
+  dst="$HOME/.local/opt/pmd-bin-$PMD_VERSION"
+  if [ -x "$dst/bin/pmd" ]; then exit 0; fi
+  echo "Installing PMD $PMD_VERSION -> $dst"
+  mkdir -p "$HOME/.local/opt"
+  curl -fsSL -o "/tmp/pmd-$PMD_VERSION.zip" "https://github.com/pmd/pmd/releases/download/pmd_releases/$PMD_VERSION/pmd-dist-$PMD_VERSION-bin.zip"
+  unzip -q -o "/tmp/pmd-$PMD_VERSION.zip" -d "$HOME/.local/opt"
+  rm -f "/tmp/pmd-$PMD_VERSION.zip"
+}
+
+java_fix() { ./gradlew spotlessApply; }
+java_spotless() { ./gradlew spotlessCheck; }
+run_novar() { mise run novar; }
+java_typecheck() { ./gradlew compileJava; }
+java_test() { ./gradlew test; }
+# The lockfile is generated on demand (gitignored) so lock drift never breaks the gate;
+# enable dependencyLocking { lockAllConfigurations() } in build.gradle.kts.
+gradle_locks() { ./gradlew dependencies --write-locks; }
+osv_audit() { osv-scanner --lockfile=gradle.lockfile; }
+
+# no-`var` must fail only on *new* `var`, never on legacy: it diffs from the merge-base of
+# the ratchet base (FOUNDRY_BASE_REF, distinct from FOUNDRY_SINCE's speed signal; default
+# origin/main, CI sets the PR base SHA) with HEAD. An unresolvable base skips (CI enforces
+# from a full-history checkout). --relative keeps the paths package-relative in a monorepo
+# package, or the src/main/java filter matches nothing.
+java_novar() {
+  mb=$(git merge-base "${FOUNDRY_BASE_REF:-origin/main}" HEAD 2>/dev/null || true)
+  if [ -z "$mb" ]; then echo "novar: cannot resolve base '${FOUNDRY_BASE_REF:-origin/main}'; skipping"; exit 0; fi
+  files=$(git diff --name-only --relative --diff-filter=ACMR "$mb" 2>/dev/null | grep -E '^src/main/java/.*\.java$' || true)
+  if [ -z "$files" ]; then echo "novar: no changed main Java files"; exit 0; fi
+  set --
+  for f in $files; do set -- "$@" "-d=$f"; done
+  pmd check "$@" -R config/pmd/no-var.xml -f text --no-progress --suppress-marker foundry-allow-var
+}
+
+java_flaky() {
+  flaky_gradle " or
+  reports.junitXml.outputLocation is redirected. Not gating on absent results."
+}
+
+# .NET ---------------------------------------------------------------------------
+
+# generic is pinned explicitly: the dotnet plugin depends only on core, and core's own
+# generic dependency is a range that could resolve off the pinned version.
+dotnet_setup_habit_hooks() { HH_EXTRA="habit-hooks-generic==$HABIT_HOOKS_VERSION" setup_habit_hooks; }
+dotnet_fix() { dotnet format; }
+dotnet_format_check() { dotnet format --verify-no-changes; }
+# TreatWarningsAsErrors turns compiler, built-in CA and NuGetAudit warnings into gate
+# failures; the five Sonar structural rules are demoted in the scaffolded .editorconfig
+# so the smells sensor gates them with the ratchet instead.
+dotnet_typecheck() { dotnet build -warnaserror; }
+dotnet_test() { dotnet test --no-build; }
+# `dotnet list --vulnerable` exits 0 even with findings, so fail explicitly when the report
+# names a vulnerable package. It is captured first, not piped into a negated grep: if
+# `dotnet list` itself errors (no project, restore failure) the phrase is simply absent
+# and the negation would pass GREEN - a broken audit reporting success.
+dotnet_vulnerable() {
+  out=$(dotnet list package --vulnerable --include-transitive 2>&1) || { echo "$out"; echo "audit: 'dotnet list' failed"; exit 1; }
+  echo "$out"
+  if echo "$out" | grep -q 'has the following vulnerable'; then echo "audit: vulnerable packages found"; exit 1; fi
+}
+# dotnet emits TRX (foundry-flaky parses it); --no-build mirrors the `test` verb.
+dotnet_flaky() {
+  flaky_report .foundry/flaky.trx TRX "the suite did not run (missing build? run typecheck first)" \
+    dotnet test --no-build --logger "trx;LogFileName=flaky.trx" --results-directory .foundry
+}
+
+# Kotlin (Gradle) ----------------------------------------------------------------
+
+kotlin_fix() { ./gradlew ktlintFormat; }
+# detekt is Kotlin's smell detector; wire a detekt baseline for the ratchet.
+kotlin_lint() { ./gradlew ktlintCheck detekt; }
+kotlin_typecheck() { ./gradlew compileKotlin; }
+kotlin_flaky() { flaky_gradle "."; }
+
+# Dispatch -----------------------------------------------------------------------
+
+stack="${FOUNDRY_STACK:?foundry-task: FOUNDRY_STACK is unset (set it in mise.toml [env])}"
+task="${1:?usage: foundry-task <task> | --list}"
+
+tasks_for() {
+  case "$1" in
+    ts) echo "fix lint smells typecheck test audit setup:habit-hooks arch test:flaky" ;;
+    python) echo "fix lint smells typecheck test audit setup:habit-hooks setup:pytools arch test:flaky" ;;
+    php) echo "fix lint smells typecheck test audit setup:habit-hooks test:flaky" ;;
+    java) echo "fix lint smells typecheck test audit setup:habit-hooks setup:pmd novar test:flaky" ;;
+    dotnet) echo "fix lint smells typecheck test audit setup:habit-hooks test:flaky" ;;
+    kotlin) echo "fix lint typecheck test audit test:flaky" ;;
+    *) echo "foundry-task: unknown stack '$1' (ts | python | php | java | dotnet | kotlin)" >&2; exit 2 ;;
+  esac
+}
+
+if [ "$task" = --list ]; then tasks_for "$stack" | tr ' ' '\n'; exit 0; fi
+
+case "$stack:$task" in
+  ts:fix) steps ts_fix_format ts_fix_eslint ts_fix_prune ;;
+  ts:lint) steps ts_lint_style run_smells ;;
+  ts:typecheck) steps ts_typecheck ;;
+  ts:test) steps ts_test ;;
+  ts:audit) steps ts_npm_audit secrets ;;
+  ts:arch) steps ts_arch ;;
+  ts:test:flaky) steps ts_flaky ;;
+
+  python:setup:pytools) steps py_setup_pytools ;;
+  python:setup:habit-hooks) steps py_setup_habit_hooks ;;
+  python:smells) smells ;;
+  python:fix) steps py_fix_check py_fix_format ;;
+  python:lint) steps py_lint_check py_lint_format run_smells ;;
+  python:typecheck) steps py_typecheck ;;
+  python:test) steps py_test ;;
+  python:audit) steps py_pip_audit secrets ;;
+  python:arch) steps py_arch ;;
+  python:test:flaky) steps py_flaky ;;
+
+  php:fix) steps php_fix ;;
+  php:lint) steps php_phpcs run_smells ;;
+  php:typecheck) steps php_typecheck ;;
+  php:test) steps php_test ;;
+  php:audit) steps php_composer_audit secrets ;;
+  php:test:flaky) steps php_flaky ;;
+
+  java:setup:pmd) steps java_setup_pmd ;;
+  java:fix) steps java_fix ;;
+  java:lint) steps java_spotless run_novar run_smells ;;
+  java:typecheck) steps java_typecheck ;;
+  java:test) steps java_test ;;
+  java:audit) steps gradle_locks osv_audit secrets ;;
+  java:novar) steps java_novar ;;
+  java:test:flaky) steps java_flaky ;;
+
+  dotnet:setup:habit-hooks) steps dotnet_setup_habit_hooks ;;
+  dotnet:fix) steps dotnet_fix ;;
+  dotnet:lint) steps dotnet_format_check run_smells ;;
+  dotnet:typecheck) steps dotnet_typecheck ;;
+  dotnet:test) steps dotnet_test ;;
+  dotnet:audit) steps dotnet_vulnerable secrets ;;
+  dotnet:test:flaky) steps dotnet_flaky ;;
+
+  kotlin:fix) steps kotlin_fix ;;
+  kotlin:lint) steps kotlin_lint ;;
+  kotlin:typecheck) steps kotlin_typecheck ;;
+  kotlin:test) steps java_test ;;
+  kotlin:audit) steps gradle_locks osv_audit secrets ;;
+  kotlin:test:flaky) steps kotlin_flaky ;;
+
+  ts:setup:habit-hooks|php:setup:habit-hooks|java:setup:habit-hooks) setup_habit_hooks ;;
+  ts:smells|php:smells|java:smells|dotnet:smells) smells counts ;;
+  *)
+    tasks_for "$stack" > /dev/null
+    echo "foundry-task: no task '$task' for stack '$stack' (try: foundry-task --list)" >&2
+    exit 2
+    ;;
+esac

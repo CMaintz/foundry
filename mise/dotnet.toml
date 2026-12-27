@@ -24,11 +24,14 @@ gitleaks = "8.24.3" # audit's secret scan
 # `habit_hooks_version` default (1.5.0).
 HABIT_HOOKS_VERSION = "1.5.0"
 HABIT_HOOKS_PLUGIN = "foundry-habit-hooks-dotnet"
-# The Foundry scripts (foundry-verb-wrap, foundry-flaky, codemap-check, foundry-explain and
-# its rule catalog) are provisioned by setup:foundry-scripts into a cache dir at this ref,
-# not vendored (see that task).
+# The Foundry scripts (foundry-task with the task bodies, foundry-verb-wrap,
+# foundry-flaky, codemap-check, foundry-explain and its rule catalog) are provisioned by
+# setup:foundry-scripts into a cache dir at this ref, not vendored (see that task).
 # Not Renovate-tracked: a bump must carry that tag's sha256 lines in setup:foundry-scripts,
 # which Renovate cannot compute.
+# The stack whose bodies foundry-task runs; the foundry-bump workflow and ruleset-guard
+# also read it to pick the template whose digest lines this file must carry.
+FOUNDRY_STACK = "dotnet"
 FOUNDRY_SCRIPTS_REF = "v2.14.0"
 # The habit-hooks venv bin on PATH (Linux `bin/`, Windows `Scripts/` - a missing one is
 # harmless), the Foundry scripts cache (so the gate runs `foundry-verb-wrap` by name),
@@ -71,99 +74,59 @@ FOUNDRY_SMELLS = "{{config_root}}/.foundry/smells.json"
 [hooks]
 # Provision the pinned habit-hooks and the cached Foundry scripts on `mise install`
 # (local and CI alike), like setup:pmd. Array form, as the java/python templates use.
-postinstall = ["mise run setup:habit-hooks", "mise run setup:foundry-scripts"]
+postinstall = ["mise run setup:foundry-scripts", "mise run setup:habit-hooks"]
 
-# Provision the pinned habit-hooks (core + dotnet sensor + generic, same version) into a
-# per-plugin venv. Auxiliary (tier c) - not a contract verb, run via postinstall on `mise install`.
+# Every task whose `run` calls foundry-task gets its body from that script, which
+# setup:foundry-scripts caches and sha256-checks at FOUNDRY_SCRIPTS_REF, so a fix to a body
+# reaches this repo with a pin bump instead of a hand edit here. Each depends on
+# setup:foundry-scripts so the script is verified before it runs, and calls it by its full
+# cache path: mise appends _.path, so a copy elsewhere on PATH would otherwise shadow the
+# pinned one. To change what a task runs, replace its `run` line with your own commands;
+# foundry-task's comments say what each body checks and why.
+
+# Provision the pinned habit-hooks (core + language plugin, same version) into a per-plugin
+# venv. Auxiliary (tier c), run via the postinstall hook on `mise install`.
 [tasks."setup:habit-hooks"]
 description = "Install the pinned habit-hooks + dotnet sensor + generic into a venv (structural smells + file-length)"
-run = '''
-set -eu
-dst="$HOME/.local/opt/$HABIT_HOOKS_PLUGIN-$HABIT_HOOKS_VERSION"
-py=""
-for c in python3 python; do
-  if command -v "$c" >/dev/null 2>&1 && "$c" --version >/dev/null 2>&1; then py="$c"; break; fi
-done
-if [ -z "$py" ]; then echo "setup:habit-hooks: no working python3/python on PATH; skipping (install Python to run smells)"; exit 0; fi
-bin="$dst/bin"; [ -d "$bin" ] || bin="$dst/Scripts"
-if "$bin/habit-hooks" --version >/dev/null 2>&1; then exit 0; fi
-echo "Installing $HABIT_HOOKS_PLUGIN + habit-hooks $HABIT_HOOKS_VERSION -> $dst"
-rm -rf "$dst"
-"$py" -m venv "$dst"
-bin="$dst/bin"; [ -d "$bin" ] || bin="$dst/Scripts"
-# generic is pinned explicitly: the dotnet plugin depends only on core, and core's own
-# generic dependency is a range that could resolve off the pinned version - the explicit
-# pin keeps all three in lockstep.
-"$bin/pip" install --disable-pip-version-check "habit-hooks==$HABIT_HOOKS_VERSION" "$HABIT_HOOKS_PLUGIN==$HABIT_HOOKS_VERSION" "habit-hooks-generic==$HABIT_HOOKS_VERSION"
-'''
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" setup:habit-hooks'
 
-# Structural smells (the dotnet sensor's Sonar warnings + generic file-length, via habit-hooks),
-# folded into `lint` below (tier b). Same check CI's habits job runs, so `gate` is the same
-# oracle locally and in CI.
-# Degrades gracefully (skip) with no .habit-hooks config/snooze or an unresolvable base;
-# FAILS only when a config + baseline exist but habit-hooks isn't on PATH (run `mise install`).
+# Structural smells on changed files (habit-hooks --branch), folded into `lint` (tier b):
+# the same check CI's habits job runs, so `gate` is the same oracle locally and in CI.
 [tasks.smells]
 description = "Structural smells on changed files (habit-hooks --branch); folded into lint"
-depends = ["setup:habit-hooks"]
-run = '''
-set -eu
-dst="$HOME/.local/opt/$HABIT_HOOKS_PLUGIN-$HABIT_HOOKS_VERSION"
-hh="$dst/bin/habit-hooks"; [ -x "$hh" ] || hh="$dst/Scripts/habit-hooks.exe"
-if [ ! -f .habit-hooks/config.toml ]; then echo "smells: no .habit-hooks/config.toml; skipping"; exit 0; fi
-if [ ! -f .habit-hooks/snooze.json ]; then m="smells: no snooze baseline yet (run bootstrap); structural smells are NOT being checked"; echo "$m"; if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::warning::$m"; fi; exit 0; fi
-mb=$(git merge-base "${FOUNDRY_BASE_REF:-origin/main}" HEAD 2>/dev/null || true)
-if [ -z "$mb" ]; then echo "smells: cannot resolve base '${FOUNDRY_BASE_REF:-origin/main}'; skipping"; exit 0; fi
-[ -x "$hh" ] || { echo "smells: pinned habit-hooks not found at $dst (run 'mise install')" >&2; exit 1; }
-echo "smells: $("$hh" --version) --branch base=$mb"
-# foundry-smells runs the same habit-hooks pipeline but tees the sensor JSON to emit
-# per-smell counts for loop-report; the gate decision is identical. It falls back to
-# habit-hooks directly until it is in the scripts cache (added to setup:foundry-scripts
-# at the next ref bump), so this never breaks while the pin catches up.
-if command -v foundry-smells > /dev/null 2>&1; then
-  foundry-smells "$hh" --branch "$mb"
-else
-  "$hh" --branch "$mb"
-fi
-'''
+depends = ["setup:foundry-scripts", "setup:habit-hooks"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" smells'
 
 [tasks.fix]
 description = "Auto-format (dotnet format)"
-run = "dotnet format"
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" fix'
 
 [tasks.lint]
 description = "Format check + structural smells (habit-hooks dotnet sensor)"
-# `dotnet format --verify-no-changes` is the style check. `mise run smells` runs habit-hooks:
-# the dotnet sensor (SonarAnalyzer structural warnings -> oversized-function, high-complexity,
-# too-many-parameters, oversized-file) plus the generic file-length check, RATCHETED against
-# the snooze baseline - the same smell scan CI runs, so `gate` is the same oracle locally and
-# in CI. The sensor owns the structural smells; typecheck (below) owns compile/CA/audit.
-run = ["dotnet format --verify-no-changes", "mise run smells"]
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" lint'
 
+# dotnet build -warnaserror; the five Sonar structural rules are demoted in .editorconfig
+# so the smells sensor gates them with the ratchet instead.
 [tasks.typecheck]
 description = "Build = C#'s compile + analyzer pass"
-# TreatWarningsAsErrors turns compiler, built-in CA and NuGetAudit warnings into gate
-# failures. The five Sonar structural rules (S104/S107/S138/S1541/S3776) are demoted to
-# `suggestion` in the scaffolded .editorconfig, so they do NOT hard-fail here - the dotnet
-# sensor gates them with the ratchet instead (run via `mise run smells` in `lint`).
-run = "dotnet build -warnaserror"
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" typecheck'
 
 [tasks.test]
 description = "Tests (wire a coverage floor via coverlet + a threshold)"
-run = "dotnet test --no-build"
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" test'
 
+# Flaky-test triage (opt-in, tier-c auxiliary): quarantined flakes in flaky-baseline.json
+# are reported but do not gate; a real failure still fails. Fold into `test` when adopted.
+# See docs/designs/flake-triager.md.
 [tasks."test:flaky"]
 description = "Tests, with quarantined flakes reported but not gating (flaky-baseline.json)"
-# dotnet emits TRX (foundry-flaky parses it); --no-build mirrors the `test` verb (the build
-# ran in typecheck, so run typecheck first for a standalone invocation).
-run = '''
-set -eu
-mkdir -p .foundry
-rep=".foundry/flaky.trx"
-rm -f "$rep"
-dotnet test --no-build --logger "trx;LogFileName=flaky.trx" --results-directory .foundry || true
-[ -f "$rep" ] || { echo "test:flaky: no TRX report at $rep - the suite did not run (missing build? run typecheck first); not gating on absent results." >&2; exit 1; }
-foundry-flaky gate "$rep" flaky-baseline.json
-'''
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" test:flaky'
 
 # Codemap drift check (advisory auxiliary, deliberately not in `gate` or `lint`): every
 # citation in docs/codemap/*.md must still resolve, and each slice prints how many commits
@@ -175,42 +138,8 @@ run = "codemap-check"
 
 [tasks.audit]
 description = "Dependency vulnerabilities and secrets (gitleaks)"
-# `dotnet list --vulnerable` exits 0 even with findings, so fail explicitly when the
-# report names a vulnerable package. But DON'T pipe `dotnet list` straight into a
-# negated grep: if `dotnet list` itself errors (no project/solution, restore failure)
-# the phrase is simply absent and the negation passes GREEN - a broken audit reporting
-# success. So capture it, fail on a non-zero `dotnet list`, THEN grep. NuGetAudit (in
-# the build above) is the other half - it warns at restore, and -warnaserror fails that.
-# The secret scan covers the working tree as git sees it (tracked and untracked files,
-# minus .gitignore'd ones), so a key is caught before it is committed. It copies that
-# tree out through a throwaway index rather than running `gitleaks dir .` directly,
-# which would also read ignored dependency trees (.venv, vendor/, build output) whose
-# bundled example keys fail the gate on day one. The repo-root .gitleaks.toml is passed
-# explicitly because a package-level mise.toml runs from the package dir, where gitleaks
-# would not find it. SAST stays in CI (security.yml).
-run = [
-    '''
-set -eu
-out=$(dotnet list package --vulnerable --include-transitive 2>&1) || { echo "$out"; echo "audit: 'dotnet list' failed"; exit 1; }
-echo "$out"
-if echo "$out" | grep -q 'has the following vulnerable'; then echo "audit: vulnerable packages found"; exit 1; fi
-''',
-    '''
-set -eu
-root=$(git rev-parse --show-toplevel)
-prefix=$(git rev-parse --show-prefix)
-set --
-if [ -f "$root/.gitleaks.toml" ]; then set -- --config "$root/.gitleaks.toml"; fi
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-idx=$(git rev-parse --git-path index)
-if [ -f "$idx" ]; then cp "$idx" "$tmp/index"; fi
-GIT_INDEX_FILE="$tmp/index" git -c core.safecrlf=false add -A -- .
-GIT_INDEX_FILE="$tmp/index" git checkout-index -a --prefix="$tmp/tree/"
-cd "$tmp/tree/$prefix"
-gitleaks dir --no-banner --redact "$@" .
-''',
-]
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" audit'
 
 # Fetch the pinned Foundry scripts into a cache dir instead of copying them into the repo
 # (agent/CI plumbing, not the repo's code; a copy drifts and needs a re-sync on every bump).
@@ -225,10 +154,11 @@ run = '''
 set -eu
 # <file> <sha256 of that file at FOUNDRY_SCRIPTS_REF>, one per line. A bare name is
 # scripts/<name>; a path (the rule catalog) is fetched from there, cached by basename.
-# foundry-smells joins this list at the next FOUNDRY_SCRIPTS_REF bump (once a tag ships
-# it); until then the `smells` task falls back to habit-hooks directly. Do NOT add a
-# comment inside the quoted block below - `read -r s want` would try to fetch it.
+# Do NOT add a comment inside the quoted block below - `read -r s want` would try to
+# fetch it.
 scripts='
+foundry-smells 00a4a273764ead682410a8588f1c5c61351f148af22fb9d6c4ce2fcce07035e7
+foundry-task bb4c3db8086837a088c2c46ffeb3100f09faec9f06a0e71a5d34b67ae27cfbf2
 foundry-verb-wrap bec5e917c13c22ed534ea0a3a49e33b099be35f05d8fc39473b0bd960fc4bf0e
 foundry-flaky 7636b33a80f8d73857f10dc909592681dd2d0f16fa798fb3f6cf4f12868af424
 codemap-check 31a57b4ec25237598abb29f34a28dbcbd1331cee0ca939a9dd8e9caa3985b5da
