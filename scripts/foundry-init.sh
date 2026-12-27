@@ -396,6 +396,17 @@ YAML
   done
 }
 
+# emit_bump <dir...> - the bump caller, only when FOUNDRY_REF ships the reusable
+# foundry-bump.yml: a caller pinned to a ref without it would fail every daily run.
+emit_bump() {
+  if curl -fsSL "$RAW/.github/workflows/foundry-bump.yml" -o /dev/null 2>/dev/null; then
+    gen_bump "$@" | write ".github/workflows/foundry-bump.yml"
+  else
+    echo "  skip: .github/workflows/foundry-bump.yml - $REF has no reusable foundry-bump.yml;"
+    echo "        add the caller once the repo is on a Foundry release that ships it (docs/MIGRATION.md)"
+  fi
+}
+
 gen_mono_gate_pkg() { # <stack> <dir> - one per-package facade call, path-filtered
   local stack="$1" dir="$2" jobid; jobid="$(mono_jobid "$dir")"
   cat <<YAML
@@ -537,7 +548,7 @@ if [ "${1:-}" = "--mono" ]; then
   emit_security_and_ratchet
   gen_mono_bootstrap "${PAIRS[@]}" | write ".github/workflows/bootstrap.yml"
   dirs=(); for pair in "${PAIRS[@]}"; do dirs+=("${pair#*:}"); done
-  gen_bump "${dirs[@]}" | write ".github/workflows/foundry-bump.yml"
+  emit_bump "${dirs[@]}"
   MONO_NOTE="Monorepo: the required check is a bare \`gate-ok\` (a top-level job, so no
 \`caller /\` prefix - unlike the single-stack \`gate / gate-ok\`). To change the package
 set later, delete the generated .github/workflows/gate.yml + bootstrap.yml (they are
@@ -553,7 +564,7 @@ else
   emit_single_gate "$STACK" "$WD"
   emit_security_and_ratchet
   if [ -n "$R_PLUGIN" ]; then emit_single_bootstrap "$R_PLUGIN" "$WD"; fi
-  gen_bump "$WD" | write ".github/workflows/foundry-bump.yml"
+  emit_bump "$WD"
   if [ -n "$R_CI" ]; then
     print_next_steps "gate / gate-ok"
   else

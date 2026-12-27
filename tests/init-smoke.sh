@@ -126,6 +126,26 @@ if [[ " ${STACKS[*]} " == *" python "* ]]; then
   rm -rf "$dir"
 fi
 
+# A ref that predates foundry-bump.yml: a caller pinned to it would fail every daily run,
+# so init must leave it out and say how to add it.
+if [[ " ${STACKS[*]} " == *" python "* ]]; then
+  stack="python, ref without foundry-bump.yml"
+  dir="$(mktemp -d)"
+  old="$(mktemp -d)"
+  (
+    git -C "$ROOT" ls-files -z | (cd "$ROOT" && xargs -0 tar -cf -) | tar -xf - -C "$old"
+    rm "$old/.github/workflows/foundry-bump.yml"
+    cd "$dir"
+    git init -q
+    FOUNDRY_RAW="file://$old" bash "$ROOT/scripts/foundry-init.sh" python > init.log 2>&1 \
+      || { cat init.log; fail "init exited non-zero"; }
+    [ ! -e .github/workflows/foundry-bump.yml ] || fail "foundry-bump.yml pinned to a ref that lacks it"
+    grep -q 'foundry-bump.yml' init.log || fail "init did not say why foundry-bump.yml was left out"
+    echo "ok [$stack]"
+  )
+  rm -rf "$dir" "$old"
+fi
+
 # Monorepo: scaffold two packages into one repo; assert per-package assets land, the
 # generated gate.yml wires both packages + the classifier + a bare gate-ok, and a
 # re-run changes nothing.
