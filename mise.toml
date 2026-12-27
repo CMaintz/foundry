@@ -35,7 +35,7 @@ run = [
     # job.workflow_repository, which are valid; ignore only that stale-schema message.
     "actionlint -shellcheck= -ignore 'property \"workflow_(repository|sha)\" is not defined'",
     # foundry-verb-wrap and foundry-task are extensionless shell scripts that *.sh misses.
-    "shellcheck scripts/*.sh tests/*.sh scripts/foundry-verb-wrap scripts/foundry-task",
+    "shellcheck scripts/*.sh tests/*.sh scripts/foundry-verb-wrap scripts/foundry-task scripts/foundry-bump-pr",
     "typos",
     # ruleset_guard.py and foundry-explain run in every consumer's CI or gate, so hold them
     # to the ruff preset consumers get.

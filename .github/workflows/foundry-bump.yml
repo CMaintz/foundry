@@ -32,6 +32,7 @@ on:
         type: string
         default: "."
       base_branch:
+        description: Branch the bump is made on and its PR targets.
         type: string
         default: "main"
       app_client_id:
@@ -66,10 +67,12 @@ jobs:
         with:
           client-id: ${{ inputs.app_client_id }}
           private-key: ${{ secrets.app_private_key }}
+      # The base branch, not the default one: the bump and its PR are against base_branch.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.base_branch }}
           token: ${{ steps.app.outputs.token || github.token }}
-      # The bump logic is foundry's scripts/foundry-bump plus the ruleset_guard.py it reads
+      # The bump logic is foundry's scripts/foundry-bump(-pr) plus the ruleset_guard.py it reads
       # the pin with, fetched at the exact ref this workflow was pinned to, as _guards.yml
       # does. It runs on the runner's python3 (3.11+ for tomllib), so no setup step.
       - name: Fetch the bump script from foundry (pinned to this workflow's ref)
@@ -81,6 +84,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             scripts/foundry-bump
+            scripts/foundry-bump-pr
             scripts/ruleset_guard.py
           sparse-checkout-cone-mode: false
       - name: Move the pin to the newest Foundry release
@@ -101,38 +105,6 @@ jobs:
           WD: ${{ inputs.working_directory }}
           TAG: ${{ steps.bump.outputs.tag }}
           BASE_BRANCH: ${{ inputs.base_branch }}
-        run: |
-          set -euo pipefail
-          path="$WD/mise.toml"
-          path="${path#./}"
-          # One branch per release (and per package, so a monorepo calling this once per
-          # package never pushes two bumps to one branch). A branch or PR that already
-          # exists for it - open, merged or closed - means this release was offered once;
-          # a second run must not open a duplicate or reopen one a human closed.
-          pkg="${WD#./}"; pkg="${pkg%/}"; pkg="${pkg//\//-}"
-          branch="chore/foundry-scripts-$TAG"
-          if [ -n "$pkg" ] && [ "$pkg" != "." ]; then branch="$branch-$pkg"; fi
-          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
-            echo "branch $branch exists - the $TAG bump is already open"; exit 0
-          fi
-          if [ -n "$(gh pr list --head "$branch" --state all --json number --jq '.[].number')" ]; then
-            echo "a PR for $branch already exists - not offering $TAG again"; exit 0
-          fi
-          if [ -n "$APP_SLUG" ]; then
-            bot="$APP_SLUG[bot]"
-            bot_id=$(gh api "/users/$bot" --jq .id)
-            note="Opened by the $APP_SLUG App, so the checks run without approval."
-          else
-            bot="github-actions[bot]"
-            bot_id=41898282
-            note="Opened with GITHUB_TOKEN, so the checks wait for one approval (Actions tab). Set app_client_id to skip that."
-          fi
-          git config user.name "$bot"
-          git config user.email "$bot_id+$bot@users.noreply.github.com"
-          git checkout -b "$branch"
-          git add "$path"
-          git commit -m "chore(deps): bump Foundry scripts to $TAG"
-          git push -u origin "$branch"
-          gh pr create --base "$BASE_BRANCH" --head "$branch" \
-            --title "chore(deps): bump Foundry scripts to $TAG" \
-            --body "Moves \`FOUNDRY_SCRIPTS_REF\` in \`$path\` to Foundry [$TAG](https://github.com/CMaintz/foundry/releases/tag/$TAG), with the sha256 lines from Foundry's template at that tag. The task bodies and gate scripts come from that release from now on; read its notes for what changed. It touches nothing but the pin, so no label is needed; the gate fetches and digest-checks the new scripts. $note"
+        # One PR per release and package, never a duplicate; older open bumps are closed in
+        # its favour. The rules and their tests live with the script.
+        run: bash .foundry/scripts/foundry-bump-pr "$TAG" "$WD" "$BASE_BRANCH"
