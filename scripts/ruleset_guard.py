@@ -28,8 +28,12 @@ Kinds:
   tests   TEST DELETION: uncommented test declarations summed over the PR's changed
           test files, INVERSE - fewer at head than base means a test was deleted or
           commented out with no replacement. A split, move or rename nets out. No <path>.
+  pin-bump  a mise.toml change that only moves FOUNDRY_SCRIPTS_REF forward to a Foundry
+            release tag, with exactly the sha256 lines of Foundry's template for its
+            FOUNDRY_STACK at that tag (fetched from Foundry; any fetch error fails). Exit 0
+            means it may skip the label; anything else in mise.toml still needs it.
 
-Usage: ruleset_guard.py <eslint|snooze|lines|coverage> <base-ref> <head-ref> <path>
+Usage: ruleset_guard.py <eslint|snooze|lines|coverage|pin-bump> <base-ref> <head-ref> <path>
        ruleset_guard.py <inline|tests|workflow-approve> <base-ref> <head-ref>
        ruleset_guard.py signoff <events.jsonl> <label,label> <head-time>
 """
@@ -38,8 +42,11 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from datetime import datetime
+
+import tomllib
 
 
 def eslint_counts(d):
@@ -364,6 +371,120 @@ def signoff(events, labels, head_time):
     return valid, [lb for lb in labels if lb not in valid]
 
 
+# The Foundry scripts pin in a consumer's mise.toml: FOUNDRY_SCRIPTS_REF plus the
+# "<script> <sha256>" lines of setup:foundry-scripts. The digests, not the ref, are what make
+# the fetched scripts (the task bodies included) trusted, so the only source for new ones
+# is Foundry's own template at a release tag. foundry-bump writes a bump from these helpers.
+FOUNDRY_URL = "https://github.com/CMaintz/foundry"
+_RELEASE = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
+_DIGEST_LINE = re.compile(r"[\w./-]+ [0-9a-f]{64}")
+_REF_LINE = re.compile(r'FOUNDRY_SCRIPTS_REF = "[^"]*"')
+_STACK = re.compile(r"[a-z]+")
+
+
+def release(ref):
+    """(major, minor, patch) for a vX.Y.Z release tag, else None (a branch, a SHA, the vN alias)."""
+    m = _RELEASE.fullmatch(ref) if isinstance(ref, str) else None
+    return tuple(int(g) for g in m.groups()) if m else None
+
+
+def pin_block(text):
+    """(the file's lines with its pin blanked, {script: sha256} in file order).
+
+    Raises ValueError unless the digest lines form one contiguous block and the file has one
+    FOUNDRY_SCRIPTS_REF line. Both are blanked to markers in the returned lines, so two files
+    whose blanked lines are equal differ in nothing but the pin; a digest-shaped line moved
+    anywhere else shows up there as an edit.
+    """
+    lines = text.replace("\r\n", "\n").split("\n")
+    idx = [i for i, ln in enumerate(lines) if _DIGEST_LINE.fullmatch(ln)]
+    if not idx or idx != list(range(idx[0], idx[-1] + 1)):
+        raise ValueError("the sha256 lines are not one contiguous block")
+    digests = dict(ln.split(" ") for ln in lines[idx[0] : idx[-1] + 1])
+    if len(digests) != len(idx):
+        raise ValueError("a script is listed twice")
+    rest = [*lines[: idx[0]], "<sha256 lines>", *lines[idx[-1] + 1 :]]
+    refs = [i for i, ln in enumerate(rest) if _REF_LINE.fullmatch(ln)]
+    if len(refs) != 1:
+        raise ValueError("expected exactly one FOUNDRY_SCRIPTS_REF line")
+    rest[refs[0]] = "<FOUNDRY_SCRIPTS_REF>"
+    return rest, digests
+
+
+def fetch_template(tag, stack, url=FOUNDRY_URL):
+    """mise/<stack>.toml at Foundry's refs/tags/<tag>. Raises on any failure.
+
+    Fetching the tag ref, rather than a raw URL that resolves branches too, is what proves
+    the ref is a tag: a branch of the same name cannot answer.
+    """
+    if not release(tag) or not _STACK.fullmatch(stack):
+        raise ValueError(f"refusing to fetch {stack!r} at {tag!r}")
+    with tempfile.TemporaryDirectory() as d:
+
+        def git(*args):
+            return subprocess.run(
+                ["git", "-C", d, *args], capture_output=True, text=True, check=True, timeout=300
+            ).stdout
+
+        git("init", "-q")
+        git("fetch", "-q", "--depth=1", "--no-tags", url, f"refs/tags/{tag}:refs/tags/{tag}")
+        return git("show", f"refs/tags/{tag}:mise/{stack}.toml")
+
+
+def _setup_digests(doc):
+    """{script: sha256} listed in a parsed mise.toml's setup:foundry-scripts task."""
+    run = doc.get("tasks", {}).get("setup:foundry-scripts", {}).get("run", "")
+    lines = run.splitlines() if isinstance(run, str) else []
+    return dict(ln.split(" ") for ln in lines if _DIGEST_LINE.fullmatch(ln))
+
+
+def pin_bump_problems(old_text, new_text, fetch=fetch_template):
+    """Why a mise.toml change is not a pure Foundry pin bump; [] when it is.
+
+    A pure bump moves FOUNDRY_SCRIPTS_REF forward from one Foundry release tag to another and swaps the
+    sha256 lines of setup:foundry-scripts for exactly the ones in Foundry's template for the
+    file's FOUNDRY_STACK at that tag, changing nothing else, comments included. Anything that
+    cannot be checked, a failed fetch above all, is a problem: the guard then falls back to
+    needing the label, never to passing.
+    """
+    try:
+        old, new = tomllib.loads(old_text), tomllib.loads(new_text)
+        old_rest, _ = pin_block(old_text)
+        new_rest, digests = pin_block(new_text)
+    except (tomllib.TOMLDecodeError, ValueError) as e:
+        return [f"not a pin bump: {e}"]
+    if old_rest != new_rest:
+        return ["changes more than FOUNDRY_SCRIPTS_REF and its sha256 lines"]
+    env = new.get("env", {})
+    tag, stack = env.get("FOUNDRY_SCRIPTS_REF"), env.get("FOUNDRY_STACK")
+    if not release(tag):
+        return [f"FOUNDRY_SCRIPTS_REF {tag!r} is not a Foundry release tag (vX.Y.Z)"]
+    if not isinstance(stack, str) or not _STACK.fullmatch(stack):
+        return ["no FOUNDRY_STACK, so there is no template to check the digests against"]
+    old_ref = old.get("env", {}).get("FOUNDRY_SCRIPTS_REF")
+    before = release(old_ref)
+    # A SHA, branch or the floating vN alias may already be ahead of the newest tag, so a
+    # move off one cannot be shown to go forward.
+    if not before:
+        return [f"the old FOUNDRY_SCRIPTS_REF {old_ref!r} is not a Foundry release tag (vX.Y.Z)"]
+    if release(tag) < before:
+        return [f"moves FOUNDRY_SCRIPTS_REF back to {tag}"]
+    if _setup_digests(new) != digests:
+        return ["the sha256 lines are not setup:foundry-scripts' list"]
+    try:
+        want = _setup_digests(tomllib.loads(fetch(tag, stack)))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError, tomllib.TOMLDecodeError) as e:
+        return [f"cannot verify against Foundry's mise/{stack}.toml at {tag}: {e}"]
+    if not want or digests != want:
+        names = sorted(set(digests) | set(want))
+        return [
+            f"{n}: {digests.get(n, 'missing')} here, {want.get(n, 'missing')} at {tag}"
+            for n in names
+            if digests.get(n) != want.get(n)
+        ] or [f"no sha256 lines at {tag}"]
+    return []
+
+
 _KINDS = {
     "eslint",
     "snooze",
@@ -375,6 +496,7 @@ _KINDS = {
     "tests-count",
     "workflow-approve",
     "signoff",
+    "pin-bump",
 }
 
 if __name__ == "__main__":
@@ -408,10 +530,15 @@ if __name__ == "__main__":
             bad = tests_loosened(base, head)
         else:
             bad = inline_loosened(base, head, WORKFLOW_DIRECTIVES if kind == "workflow-approve" else INLINE_DIRECTIVES)
+    elif kind == "pin-bump":
+        base, head, path = sys.argv[2:5]
+        bad = pin_bump_problems(_git_show(base, path), _git_show(head, path))
     else:
         base, head, path = sys.argv[2:5]
         bad = loosened(kind, _git_show(base, path), _git_show(head, path))
-    verb = {"coverage": "removed/decreased", "tests": "tests"}.get(kind, "added/increased")
+    verb = {"coverage": "removed/decreased", "tests": "tests", "pin-bump": "not a verified pin bump"}.get(
+        kind, "added/increased"
+    )
     for k in bad[:20]:
         print(f"  {verb}: {k}", file=sys.stderr)
     sys.exit(1 if bad else 0)

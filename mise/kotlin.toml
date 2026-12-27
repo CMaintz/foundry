@@ -7,11 +7,14 @@ java = "21" # Kotlin compiles on the JVM; pin to what the repo targets
 gitleaks = "8.24.3" # audit's secret scan
 
 [env]
-# The Foundry scripts (foundry-verb-wrap, foundry-flaky, codemap-check, foundry-explain and
-# its rule catalog) are provisioned by setup:foundry-scripts into a cache dir at this ref,
-# not vendored (see that task).
+# The Foundry scripts (foundry-task with the task bodies, foundry-verb-wrap,
+# foundry-flaky, codemap-check, foundry-explain and its rule catalog) are provisioned by
+# setup:foundry-scripts into a cache dir at this ref, not vendored (see that task).
 # Not Renovate-tracked: a bump must carry that tag's sha256 lines in setup:foundry-scripts,
-# which Renovate cannot compute.
+# which Renovate cannot compute. The foundry-bump workflow opens that PR instead.
+# The stack whose bodies foundry-task runs; the foundry-bump workflow and ruleset-guard
+# also read it to pick the template whose digest lines this file must carry.
+FOUNDRY_STACK = "kotlin"
 FOUNDRY_SCRIPTS_REF = "v2.14.0"
 # The Foundry scripts cache (so the gate runs `foundry-verb-wrap` by name), then the
 # repo's own scripts/.
@@ -61,6 +64,7 @@ set -eu
 # <file> <sha256 of that file at FOUNDRY_SCRIPTS_REF>, one per line. A bare name is
 # scripts/<name>; a path (the rule catalog) is fetched from there, cached by basename.
 scripts='
+foundry-task b9fdc9e7ad87fc2b4a0ea549779373826a302be46ada1b90f6e60918ca455e1f
 foundry-verb-wrap bec5e917c13c22ed534ea0a3a49e33b099be35f05d8fc39473b0bd960fc4bf0e
 foundry-flaky 7636b33a80f8d73857f10dc909592681dd2d0f16fa798fb3f6cf4f12868af424
 codemap-check 31a57b4ec25237598abb29f34a28dbcbd1331cee0ca939a9dd8e9caa3985b5da
@@ -72,6 +76,15 @@ dst="$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF"
 base="https://raw.githubusercontent.com/CMaintz/foundry/$FOUNDRY_SCRIPTS_REF"
 # sha256sum ships with Linux and Git Bash; macOS has only shasum.
 digest() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+# Retry what a CDN hiccup looks like: --retry covers a 503 or a timeout, and
+# --retry-all-errors (curl 7.71+) a reset connection too. An older curl rejects that flag,
+# so it is passed only when this curl lists it.
+set -- --retry 3 --retry-delay 2
+old_curl=""
+case "$(curl --help all 2>/dev/null; curl --help 2>/dev/null)" in
+  *--retry-all-errors*) set -- "$@" --retry-all-errors ;;
+  *) old_curl=" (this curl has no --retry-all-errors, so a reset connection was not retried; curl 7.71+ retries it)" ;;
+esac
 mkdir -p "$dst"
 while read -r s want; do
   [ -n "$s" ] || continue
@@ -81,9 +94,24 @@ while read -r s want; do
   # A per-run temp file, moved into place only once verified: concurrent runs (parallel
   # worktrees share $HOME) never write into each other's download or expose a partial one.
   tmp=$(mktemp "$dst/.$f.XXXXXX")
-  if ! curl -fsSL "$base/$src" -o "$tmp"; then
+  # No --fail, so a 404 (the script is not at that ref) is told apart from a network
+  # failure. A retried download is still digest-checked below.
+  if ! code=$(curl -sSL "$@" -w '%{http_code}' "$base/$src" -o "$tmp"); then
     rm -f "$tmp"
-    echo "setup:foundry-scripts: cannot fetch $s at $FOUNDRY_SCRIPTS_REF (network needed once per ref)" >&2
+    echo "setup:foundry-scripts: cannot reach $base to fetch $s (network needed once per ref)$old_curl" >&2
+    exit 1
+  fi
+  if [ "$code" = 404 ]; then
+    rm -f "$tmp"
+    echo "setup:foundry-scripts: $s not found at $FOUNDRY_SCRIPTS_REF: the pin predates it." >&2
+    echo "  This template lists a script that ref does not ship. Move FOUNDRY_SCRIPTS_REF and its" >&2
+    echo "  digest lines to a Foundry release that has it (the foundry-bump PR does)." >&2
+    exit 1
+  fi
+  # A file:// base (a local mirror) reports 000 for a file it served.
+  if [ "$code" != 200 ] && [ "$code" != 000 ]; then
+    rm -f "$tmp"
+    echo "setup:foundry-scripts: fetching $s at $FOUNDRY_SCRIPTS_REF got HTTP $code$old_curl" >&2
     exit 1
   fi
   got=$(digest "$tmp")
@@ -101,41 +129,43 @@ $scripts
 EOF
 '''
 
+# Every task whose `run` calls foundry-task gets its body from that script, which
+# setup:foundry-scripts caches and sha256-checks at FOUNDRY_SCRIPTS_REF, so a fix to a body
+# reaches this repo with a pin bump instead of a hand edit here. Each depends on
+# setup:foundry-scripts so the script is verified before it runs, and calls it by its full
+# cache path: mise appends _.path, so a copy elsewhere on PATH would otherwise shadow the
+# pinned one. To change what a task runs, replace its `run` line with your own commands;
+# foundry-task's comments say what each body checks and why.
+
 [tasks.fix]
 description = "Auto-format (ktlint)"
-run = "./gradlew ktlintFormat"
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" fix'
 
+# Wire a detekt baseline (detektBaseline) for the ratchet, so only new smells fail.
 [tasks.lint]
 description = "Style (ktlint) + structural smells (detekt)"
-# detekt is Kotlin's smell detector - the analogue of PMD for Java. Wire a detekt
-# baseline (detektBaseline) for the ratchet, so only new smells fail.
-run = "./gradlew ktlintCheck detekt"
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" lint'
 
 [tasks.typecheck]
 description = "Compilation is Kotlin's type check"
-run = "./gradlew compileKotlin"
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" typecheck'
 
 [tasks.test]
 description = "Tests (wire a coverage floor via kover or jacoco)"
-run = "./gradlew test"
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" test'
 
+# Flaky-test triage (opt-in, tier-c auxiliary): quarantined flakes in flaky-baseline.json
+# are reported but do not gate; a real failure still fails. Fold into `test` when adopted.
+# See docs/designs/flake-triager.md.
+# foundry-flaky is a python3 script, so this needs python3 on PATH.
 [tasks."test:flaky"]
 description = "Tests, with quarantined flakes reported but not gating (flaky-baseline.json)"
-# foundry-flaky is a python3 script, so this opt-in task needs python3 on PATH - the rest of
-# the Kotlin gate does not.
-run = '''
-set -eu
-dir="build/test-results/test"
-# Clear stale per-class XML first: `|| true` swallows a compile failure, and Gradle leaves
-# old files behind, so stale XML could otherwise pass the glob and gate green on old results.
-rm -rf "$dir"
-./gradlew test || true
-if ! ls "$dir"/*.xml >/dev/null 2>&1; then
-  echo "test:flaky: no JUnit XML under $dir - the suite did not run (compile error?)." >&2
-  exit 1
-fi
-foundry-flaky gate "$dir" flaky-baseline.json
-'''
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" test:flaky'
 
 # Codemap drift check (advisory auxiliary, deliberately not in `gate` or `lint`): every
 # citation in docs/codemap/*.md must still resolve, and each slice prints how many commits
@@ -147,34 +177,8 @@ run = "codemap-check"
 
 [tasks.audit]
 description = "Dependency CVEs via osv-scanner over a Gradle lockfile (needs osv-scanner on PATH), and secrets (gitleaks)"
-# Enable dependencyLocking { lockAllConfigurations() }; lockfile generated on
-# demand (gitignored) so lock drift never breaks the gate.
-# The secret scan covers the working tree as git sees it (tracked and untracked files,
-# minus .gitignore'd ones), so a key is caught before it is committed. It copies that
-# tree out through a throwaway index rather than running `gitleaks dir .` directly,
-# which would also read ignored dependency trees (.venv, vendor/, build output) whose
-# bundled example keys fail the gate on day one. The repo-root .gitleaks.toml is passed
-# explicitly because a package-level mise.toml runs from the package dir, where gitleaks
-# would not find it. SAST stays in CI (security.yml).
-run = [
-    "./gradlew dependencies --write-locks",
-    "osv-scanner --lockfile=gradle.lockfile",
-    '''
-set -eu
-root=$(git rev-parse --show-toplevel)
-prefix=$(git rev-parse --show-prefix)
-set --
-if [ -f "$root/.gitleaks.toml" ]; then set -- --config "$root/.gitleaks.toml"; fi
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-idx=$(git rev-parse --git-path index)
-if [ -f "$idx" ]; then cp "$idx" "$tmp/index"; fi
-GIT_INDEX_FILE="$tmp/index" git -c core.safecrlf=false add -A -- .
-GIT_INDEX_FILE="$tmp/index" git checkout-index -a --prefix="$tmp/tree/"
-cd "$tmp/tree/$prefix"
-gitleaks dir --no-banner --redact "$@" .
-''',
-]
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" audit'
 
 [tasks.gate]
 description = "The oracle. Sequential - the VERBS must never be mise `depends` (those run in parallel)."

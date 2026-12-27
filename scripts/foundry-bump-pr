@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# foundry-bump-pr - open the PR for a pin bump foundry-bump has written, once per release.
+#
+#   foundry-bump-pr <tag> <working_directory> <base_branch>
+#
+# Run from the repo root, with the bumped <working_directory>/mise.toml in the working tree,
+# `origin` pushable and `gh` authenticated. Env: APP_SLUG, the GitHub App the token belongs
+# to (empty for GITHUB_TOKEN), so the commit is authored as the identity that pushes it.
+#
+# One branch per release and package: chore/foundry-scripts-<tag>[-<package>], so a
+# monorepo calling this once per package never pushes two bumps to one branch.
+#   - A PR for that branch in any state means the release was offered: nothing happens, so
+#     a second run never opens a duplicate or reopens one a human closed.
+#   - A branch with no PR (a run that pushed and then failed) gets its PR.
+#   - Otherwise the bump is committed, pushed and opened.
+# An older bump PR for the same package that is still open is then closed with a comment
+# linking the new one, so only the newest release waits for review.
+set -euo pipefail
+
+tag="$1" wd="$2" base="$3"
+path="$wd/mise.toml"
+path="${path#./}"
+pkg="${wd#./}"; pkg="${pkg%/}"; pkg="${pkg//\//-}"
+[ "$pkg" = "." ] && pkg=""
+prefix="chore/foundry-scripts-"
+branch="$prefix$tag${pkg:+-$pkg}"
+title="chore(deps): bump Foundry scripts to $tag"
+
+if [ -n "$(gh pr list --head "$branch" --state all --json number --jq '.[].number')" ]; then
+  echo "a PR for $branch already exists - not offering $tag again"
+  exit 0
+fi
+
+if [ -n "${APP_SLUG:-}" ]; then
+  bot="${APP_SLUG}[bot]"
+  bot_id=$(gh api "/users/$bot" --jq .id)
+  note="Opened by the $APP_SLUG App, so the checks run without approval."
+else
+  bot="github-actions[bot]"
+  bot_id=41898282
+  note="Opened with GITHUB_TOKEN, so the checks wait for one approval (Actions tab). Set app_client_id to skip that."
+fi
+
+if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+  echo "branch $branch exists with no PR - opening the PR from it"
+else
+  git config user.name "$bot"
+  git config user.email "$bot_id+$bot@users.noreply.github.com"
+  git checkout -b "$branch"
+  git add "$path"
+  git commit -m "$title"
+  git push -u origin "$branch"
+fi
+
+url=$(gh pr create --base "$base" --head "$branch" --title "$title" \
+  --body "Moves \`FOUNDRY_SCRIPTS_REF\` in \`$path\` to Foundry [$tag](https://github.com/CMaintz/foundry/releases/tag/$tag), with the sha256 lines from Foundry's template at that tag. The task bodies and gate scripts come from that release from now on; read its notes for what changed. It touches nothing but the pin, so no label is needed; the gate fetches and digest-checks the new scripts. $note")
+echo "$url"
+
+gh pr list --state open --json number,headRefName --jq '.[] | "\(.number) \(.headRefName)"' |
+  while read -r number head; do
+    rest="${head#"$prefix"}"
+    [ "$rest" != "$head" ] && [ "$head" != "$branch" ] || continue
+    # The same package's bump for another release: vX.Y.Z then exactly this package suffix.
+    [[ "$rest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-.+)?$ ]] || continue
+    [ "${BASH_REMATCH[1]}" = "${pkg:+-$pkg}" ] || continue
+    gh pr close "$number" --delete-branch --comment "Superseded by $url, which bumps to $tag."
+  done

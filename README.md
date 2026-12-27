@@ -104,6 +104,7 @@ Auxiliary reusables you call directly (not behind a facade):
 |---|---|
 | `web.yml` | max-file-length gate for HTML/CSS |
 | `bootstrap.yml` | regenerates the habit-hooks snooze baseline on Linux and opens a PR |
+| `foundry-bump.yml` | opens one PR when Foundry has a newer release, moving `FOUNDRY_SCRIPTS_REF` and its sha256 lines (scaffolded as a daily caller) |
 | `ratchet-report.yml` | PR comment showing how the accepted-debt baselines moved |
 | `autofix.yml` | add an `autofix` label to a PR → runs `mise run fix`, commits + pushes the result |
 | `changes.yml` | monorepo path classifier - builds only the packages a PR touched (fail-safe: an unclassified path rebuilds everything) |
@@ -209,9 +210,12 @@ bash scripts/cut-release.sh minor      # or major | patch | X.Y.Z  (--dry-run to
 It reads the current version from the latest tag (the only source of truth), builds
 the `CHANGELOG` section from the conventional commits since that tag, points every
 template's `FOUNDRY_SCRIPTS_REF` and script sha256 lines at the new tag (so a repo
-scaffolded at the tag fetches and verifies that tag's scripts), tags + pushes,
+scaffolded at the tag fetches and verifies that tag's scripts, and a consumer's
+`foundry-bump` workflow can copy them), tags + pushes,
 creates the GitHub release, and advances the `vX` alias - deterministically, in one
-auditable step. It **refuses** a non-major bump when it sees a breaking commit, so
+auditable step. Cut a release right after merging a change that adds a fetched script:
+until then `main`'s templates list its digest while pinned to the previous tag, which
+lacks it, so a repo scaffolded from `main` fails its first `mise install`. It **refuses** a non-major bump when it sees a breaking commit, so
 semver can't silently slip. (This replaced release-please, whose separate manifest
 state could desync from the tags.)
 

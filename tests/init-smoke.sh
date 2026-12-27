@@ -16,6 +16,16 @@ export FOUNDRY_RAW="file://$ROOT" FOUNDRY_REF="v0.0.0-smoke"
 
 fail() { echo "FAIL [$stack]: $*" >&2; exit 1; }
 
+# The foundry-task layout: one-line verbs that run the cached, digest-checked bodies for
+# the stack, so a pin bump alone updates them.
+check_layout() { # <mise.toml> <stack>
+  grep -qxF "FOUNDRY_STACK = \"$2\"" "$1" || fail "$1 does not set FOUNDRY_STACK = $2"
+  grep -qE '^foundry-task [0-9a-f]{64}$' "$1" || fail "$1 does not fetch foundry-task"
+  for verb in fix lint typecheck test audit; do
+    grep -qF "/foundry-task\" $verb'" "$1" || fail "$1: $verb does not run foundry-task"
+  done
+}
+
 snapshot() { find . -path ./.git -prune -o -type f ! -name '*.log' -print0 | sort -z | xargs -0 sha256sum; }
 
 for stack in "${STACKS[@]}"; do
@@ -29,7 +39,8 @@ for stack in "${STACKS[@]}"; do
     bash "$ROOT/scripts/foundry-init.sh" "$stack" > first.log 2>&1 || { cat first.log; fail "init exited non-zero"; }
 
     expected=(mise.toml .habit-hooks/config.toml .gitleaks.toml renovate.json
-      .github/workflows/gate.yml .github/workflows/security.yml .github/workflows/ratchet.yml)
+      .github/workflows/gate.yml .github/workflows/security.yml .github/workflows/ratchet.yml
+      .github/workflows/foundry-bump.yml)
     case "$stack" in
       ts) expected+=(tsconfig.json .jscpd.json .prettierrc.json .github/workflows/bootstrap.yml) ;;
       java) expected+=(pmd/ruleset.xml config/pmd/no-var.xml .jscpd.json .github/workflows/bootstrap.yml) ;;
@@ -50,6 +61,8 @@ for stack in "${STACKS[@]}"; do
       python3 -c 'import tomllib; tomllib.load(open("ruff.toml", "rb"))' || fail "ruff.toml does not parse"
     fi
     grep -q '@v0.0.0-smoke' .github/workflows/security.yml || fail "workflows not pinned to FOUNDRY_REF"
+    grep -q 'workflows/foundry-bump.yml@v0.0.0-smoke' .github/workflows/foundry-bump.yml \
+      || fail "foundry-bump.yml does not call the pinned bump workflow"
 
     # Facade stacks get a gate.yml that pins the gate.yml facade + passes `stack`; only
     # kotlin (no reusable workflow yet) gets the inline `mise run gate`.
@@ -58,6 +71,8 @@ for stack in "${STACKS[@]}"; do
       *) grep -q 'workflows/gate.yml@v0.0.0-smoke' .github/workflows/gate.yml || fail "$stack gate.yml does not pin the facade"
          grep -q "stack: \"$stack\"" .github/workflows/gate.yml || fail "$stack gate.yml does not pass stack: $stack" ;;
     esac
+
+    check_layout mise.toml "$stack"
 
     python3 - <<'PY' || fail "a generated config does not parse"
 import json, tomllib
@@ -111,6 +126,26 @@ if [[ " ${STACKS[*]} " == *" python "* ]]; then
   rm -rf "$dir"
 fi
 
+# A ref that predates foundry-bump.yml: a caller pinned to it would fail every daily run,
+# so init must leave it out and say how to add it.
+if [[ " ${STACKS[*]} " == *" python "* ]]; then
+  stack="python, ref without foundry-bump.yml"
+  dir="$(mktemp -d)"
+  old="$(mktemp -d)"
+  (
+    git -C "$ROOT" ls-files -z | (cd "$ROOT" && xargs -0 tar -cf -) | tar -xf - -C "$old"
+    rm "$old/.github/workflows/foundry-bump.yml"
+    cd "$dir"
+    git init -q
+    FOUNDRY_RAW="file://$old" bash "$ROOT/scripts/foundry-init.sh" python > init.log 2>&1 \
+      || { cat init.log; fail "init exited non-zero"; }
+    [ ! -e .github/workflows/foundry-bump.yml ] || fail "foundry-bump.yml pinned to a ref that lacks it"
+    grep -q 'foundry-bump.yml' init.log || fail "init did not say why foundry-bump.yml was left out"
+    echo "ok [$stack]"
+  )
+  rm -rf "$dir" "$old"
+fi
+
 # Monorepo: scaffold two packages into one repo; assert per-package assets land, the
 # generated gate.yml wires both packages + the classifier + a bare gate-ok, and a
 # re-run changes nothing.
@@ -126,8 +161,14 @@ dir="$(mktemp -d)"
     frontend/.habit-hooks/config.toml backend/pmd/ruleset.xml frontend/tsconfig.json
     .gitleaks.toml renovate.json
     .github/workflows/gate.yml .github/workflows/security.yml
-    .github/workflows/ratchet.yml .github/workflows/bootstrap.yml)
+    .github/workflows/ratchet.yml .github/workflows/bootstrap.yml .github/workflows/foundry-bump.yml)
   for f in "${expected[@]}"; do [ -s "$f" ] || fail "missing or empty: $f"; done
+  for needle in 'working_directory: "backend"' 'working_directory: "frontend"'; do
+    grep -qF "$needle" .github/workflows/foundry-bump.yml || fail "mono foundry-bump.yml missing: $needle"
+  done
+
+  check_layout backend/mise.toml java
+  check_layout frontend/mise.toml ts
 
   g=.github/workflows/gate.yml
   for needle in 'changes.yml@v0.0.0-smoke' 'working_directory: backend' \

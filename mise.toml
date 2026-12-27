@@ -20,8 +20,8 @@ gitleaks = "8.24.3"
 [tasks.fix]
 description = "Auto-fix what is mechanically fixable; never opinionated"
 run = [
-    "ruff format --config presets/lint/ruff.toml scripts/ruleset_guard.py scripts/foundry-explain",
-    "ruff check --fix --config presets/lint/ruff.toml scripts/ruleset_guard.py scripts/foundry-explain",
+    "ruff format --config presets/lint/ruff.toml scripts/ruleset_guard.py scripts/foundry-explain scripts/foundry-bump",
+    "ruff check --fix --config presets/lint/ruff.toml scripts/ruleset_guard.py scripts/foundry-explain scripts/foundry-bump",
 ]
 
 [tasks.lint]
@@ -34,13 +34,13 @@ run = [
     # once. actionlint 1.7.12's `job` schema predates job.workflow_sha /
     # job.workflow_repository, which are valid; ignore only that stale-schema message.
     "actionlint -shellcheck= -ignore 'property \"workflow_(repository|sha)\" is not defined'",
-    # foundry-verb-wrap is an extensionless shell script that *.sh misses.
-    "shellcheck scripts/*.sh tests/*.sh scripts/foundry-verb-wrap",
+    # foundry-verb-wrap and foundry-task are extensionless shell scripts that *.sh misses.
+    "shellcheck scripts/*.sh tests/*.sh scripts/foundry-verb-wrap scripts/foundry-task scripts/foundry-bump-pr",
     "typos",
     # ruleset_guard.py and foundry-explain run in every consumer's CI or gate, so hold them
     # to the ruff preset consumers get.
-    "ruff format --check --config presets/lint/ruff.toml scripts/ruleset_guard.py scripts/foundry-explain",
-    "ruff check --config presets/lint/ruff.toml scripts/ruleset_guard.py scripts/foundry-explain",
+    "ruff format --check --config presets/lint/ruff.toml scripts/ruleset_guard.py scripts/foundry-explain scripts/foundry-bump",
+    "ruff check --config presets/lint/ruff.toml scripts/ruleset_guard.py scripts/foundry-explain scripts/foundry-bump",
 ]
 
 [tasks.typecheck]

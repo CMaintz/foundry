@@ -25,7 +25,9 @@ gitleaks = "8.24.3" # audit's secret scan
 # name, so it can't be a clean [tools] entry. Pin the version here; setup:pmd
 # installs it idempotently, the postinstall hook runs that on `mise install`, and
 # its bin goes on mise's PATH - so the habit-hooks Java sensor + no-var find PMD
-# with no manual install, identically local and in CI.
+# with no manual install, identically local and in CI. setup:pmd checks the download
+# against foundry-task's sha256 for that version; pinning a PMD it does not know needs a
+# PMD_SHA256 line here too.
 [env]
 PMD_VERSION = "7.27.0"
 # habit-hooks (the structural-smell detector) is a pinned, mise-managed pip tool, like
@@ -35,11 +37,14 @@ PMD_VERSION = "7.27.0"
 # it (presets/renovate.json); keep it == the reusable workflow's `habit_hooks_version`.
 HABIT_HOOKS_VERSION = "1.5.0"
 HABIT_HOOKS_PLUGIN = "habit-hooks-java"
-# The Foundry scripts (foundry-verb-wrap, foundry-flaky, codemap-check, foundry-explain and
-# its rule catalog) are provisioned by setup:foundry-scripts into a cache dir at this ref,
-# not vendored (see that task).
+# The Foundry scripts (foundry-task with the task bodies, foundry-verb-wrap,
+# foundry-flaky, codemap-check, foundry-explain and its rule catalog) are provisioned by
+# setup:foundry-scripts into a cache dir at this ref, not vendored (see that task).
 # Not Renovate-tracked: a bump must carry that tag's sha256 lines in setup:foundry-scripts,
-# which Renovate cannot compute.
+# which Renovate cannot compute. The foundry-bump workflow opens that PR instead.
+# The stack whose bodies foundry-task runs; the foundry-bump workflow and ruleset-guard
+# also read it to pick the template whose digest lines this file must carry.
+FOUNDRY_STACK = "java"
 FOUNDRY_SCRIPTS_REF = "v2.14.0"
 # PMD + the habit-hooks venv bin (Linux `bin/`, Windows `Scripts/` - a missing one on PATH
 # is harmless), the Foundry scripts cache (so the gate runs `foundry-verb-wrap` by
@@ -84,19 +89,20 @@ FOUNDRY_SMELLS = "{{config_root}}/.foundry/smells.json"
 [hooks]
 # Provision the pinned tools on `mise install` (local and CI alike). Array form runs
 # them in order; each no-ops on a warm install.
-postinstall = ["mise run setup:pmd", "mise run setup:habit-hooks", "mise run setup:foundry-scripts"]
+postinstall = ["mise run setup:foundry-scripts", "mise run setup:pmd", "mise run setup:habit-hooks"]
+
+# Every task whose `run` calls foundry-task gets its body from that script, which
+# setup:foundry-scripts caches and sha256-checks at FOUNDRY_SCRIPTS_REF, so a fix to a body
+# reaches this repo with a pin bump instead of a hand edit here. Each depends on
+# setup:foundry-scripts so the script is verified before it runs, and calls it by its full
+# cache path: mise appends _.path, so a copy elsewhere on PATH would otherwise shadow the
+# pinned one. To change what a task runs, replace its `run` line with your own commands;
+# foundry-task's comments say what each body checks and why.
 
 [tasks."setup:pmd"]
 description = "Install the pinned PMD if absent (habit-hooks Java sensor + no-var need it)"
-run = """
-dst="$HOME/.local/opt/pmd-bin-$PMD_VERSION"
-if [ -x "$dst/bin/pmd" ]; then exit 0; fi
-echo "Installing PMD $PMD_VERSION -> $dst"
-mkdir -p "$HOME/.local/opt"
-curl -fsSL -o "/tmp/pmd-$PMD_VERSION.zip" "https://github.com/pmd/pmd/releases/download/pmd_releases/$PMD_VERSION/pmd-dist-$PMD_VERSION-bin.zip"
-unzip -q -o "/tmp/pmd-$PMD_VERSION.zip" -d "$HOME/.local/opt"
-rm -f "/tmp/pmd-$PMD_VERSION.zip"
-"""
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" setup:pmd'
 
 # Fetch the pinned Foundry scripts into a cache dir instead of copying them into the repo
 # (agent/CI plumbing, not the repo's code; a copy drifts and needs a re-sync on every bump).
@@ -111,10 +117,11 @@ run = '''
 set -eu
 # <file> <sha256 of that file at FOUNDRY_SCRIPTS_REF>, one per line. A bare name is
 # scripts/<name>; a path (the rule catalog) is fetched from there, cached by basename.
-# foundry-smells joins this list at the next FOUNDRY_SCRIPTS_REF bump (once a tag ships
-# it); until then the `smells` task falls back to habit-hooks directly. Do NOT add a
-# comment inside the quoted block below - `read -r s want` would try to fetch it.
+# Do NOT add a comment inside the quoted block below - `read -r s want` would try to
+# fetch it.
 scripts='
+foundry-smells 00a4a273764ead682410a8588f1c5c61351f148af22fb9d6c4ce2fcce07035e7
+foundry-task b9fdc9e7ad87fc2b4a0ea549779373826a302be46ada1b90f6e60918ca455e1f
 foundry-verb-wrap bec5e917c13c22ed534ea0a3a49e33b099be35f05d8fc39473b0bd960fc4bf0e
 foundry-flaky 7636b33a80f8d73857f10dc909592681dd2d0f16fa798fb3f6cf4f12868af424
 codemap-check 31a57b4ec25237598abb29f34a28dbcbd1331cee0ca939a9dd8e9caa3985b5da
@@ -126,6 +133,15 @@ dst="$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF"
 base="https://raw.githubusercontent.com/CMaintz/foundry/$FOUNDRY_SCRIPTS_REF"
 # sha256sum ships with Linux and Git Bash; macOS has only shasum.
 digest() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+# Retry what a CDN hiccup looks like: --retry covers a 503 or a timeout, and
+# --retry-all-errors (curl 7.71+) a reset connection too. An older curl rejects that flag,
+# so it is passed only when this curl lists it.
+set -- --retry 3 --retry-delay 2
+old_curl=""
+case "$(curl --help all 2>/dev/null; curl --help 2>/dev/null)" in
+  *--retry-all-errors*) set -- "$@" --retry-all-errors ;;
+  *) old_curl=" (this curl has no --retry-all-errors, so a reset connection was not retried; curl 7.71+ retries it)" ;;
+esac
 mkdir -p "$dst"
 while read -r s want; do
   [ -n "$s" ] || continue
@@ -135,9 +151,24 @@ while read -r s want; do
   # A per-run temp file, moved into place only once verified: concurrent runs (parallel
   # worktrees share $HOME) never write into each other's download or expose a partial one.
   tmp=$(mktemp "$dst/.$f.XXXXXX")
-  if ! curl -fsSL "$base/$src" -o "$tmp"; then
+  # No --fail, so a 404 (the script is not at that ref) is told apart from a network
+  # failure. A retried download is still digest-checked below.
+  if ! code=$(curl -sSL "$@" -w '%{http_code}' "$base/$src" -o "$tmp"); then
     rm -f "$tmp"
-    echo "setup:foundry-scripts: cannot fetch $s at $FOUNDRY_SCRIPTS_REF (network needed once per ref)" >&2
+    echo "setup:foundry-scripts: cannot reach $base to fetch $s (network needed once per ref)$old_curl" >&2
+    exit 1
+  fi
+  if [ "$code" = 404 ]; then
+    rm -f "$tmp"
+    echo "setup:foundry-scripts: $s not found at $FOUNDRY_SCRIPTS_REF: the pin predates it." >&2
+    echo "  This template lists a script that ref does not ship. Move FOUNDRY_SCRIPTS_REF and its" >&2
+    echo "  digest lines to a Foundry release that has it (the foundry-bump PR does)." >&2
+    exit 1
+  fi
+  # A file:// base (a local mirror) reports 000 for a file it served.
+  if [ "$code" != 200 ] && [ "$code" != 000 ]; then
+    rm -f "$tmp"
+    echo "setup:foundry-scripts: fetching $s at $FOUNDRY_SCRIPTS_REF got HTTP $code$old_curl" >&2
     exit 1
   fi
   got=$(digest "$tmp")
@@ -157,60 +188,36 @@ EOF
 
 [tasks.fix]
 description = "Auto-format (Spotless; use ratchetFrom('origin/main') to avoid a big-bang reformat)"
-run = "./gradlew spotlessApply"
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" fix'
 
+# spotlessCheck, then `mise run novar` and `mise run smells` (both ratchet-scoped, so they
+# never fail on legacy code).
 [tasks.lint]
 description = "Format check (Spotless) + no-`var` + structural smells (habit-hooks/PMD) on changed source."
-# lint is 'style + smells' (CONTRACT.md), not only auto-fixable formatting: Spotless
-# is mechanical (`mise run fix`), but no-`var` is a real rule - fix it or tag a
-# justified use. Both are non-mutating here. novar is ratchet-scoped (see below), so
-# folding it in never fails on legacy `var`. `mise run smells` runs the same habit-hooks
-# scan CI runs, so `gate` is the same oracle locally and in CI (both skip gracefully with
-# no .habit-hooks baseline).
-run = ["./gradlew spotlessCheck", "mise run novar", "mise run smells"]
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" lint'
 
 [tasks.typecheck]
 description = "Compilation is Java's type check"
-run = "./gradlew compileJava"
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" typecheck'
 
 [tasks.test]
 description = "Tests (wire a coverage floor via jacocoTestCoverageVerification)"
-run = "./gradlew test"
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" test'
 
-# Flaky-test triage (opt-in, tier-c auxiliary) - the Java counterpart of ts's `test:flaky`.
-# Runs the suite, then `foundry-flaky gate` post-processes Gradle's JUnit XML against
-# flaky-baseline.json: a quarantined flake is printed but does not gate; a real failure
-# still fails. `gate` also appends the green-streak log that `foundry-flaky prune` reads to
-# auto-re-arm tests gone stable (>= M green runs). Fold into `test` when adopted; keep the
-# coverage floor on the main `test`. See docs/designs/flake-triager.md. `foundry-flaky` is on
-# PATH via the setup:foundry-scripts cache dir.
-#
-# Classify a failure into flake-vs-real with explicit reruns (NOT `--rerun-tasks`, which
-# hides flakes). Quote the id - Gradle's --tests matches fully.qualified.Class.method:
+# Flaky-test triage (opt-in, tier-c auxiliary): quarantined flakes in flaky-baseline.json
+# are reported but do not gate; a real failure still fails. Fold into `test` when adopted.
+# See docs/designs/flake-triager.md.
+# Classify a failure with explicit reruns (NOT `--rerun-tasks`, which hides flakes):
 #   foundry-flaky classify --runs 5 --rerun './gradlew test --tests "{test}"' \
 #     build/test-results/test flaky-baseline.json
-# Parameterized tests report as `method(Type)[1]` / `method[1]`; --tests only matches those
-# as a glob (`"...method*"`) and the bracketed id won't round-trip - quarantine by hand.
 [tasks."test:flaky"]
 description = "Tests, with quarantined flakes reported but not gating (flaky-baseline.json)"
-# `|| true`: let the gate decision come from foundry-flaky, not gradle's exit. The report
-# dir is globbed and the task FAILS if it is empty (a repo that redirects junitXml via
-# reports.junitXml.outputLocation must point this at its real location) - never a silent pass.
-run = '''
-set -eu
-dir="build/test-results/test"
-# Clear last run's XML first: `|| true` below swallows a compile failure too, and Gradle
-# leaves per-class files behind, so stale XML could otherwise pass the glob and gate green
-# on old results.
-rm -rf "$dir"
-./gradlew test || true
-if ! ls "$dir"/*.xml >/dev/null 2>&1; then
-  echo "test:flaky: no JUnit XML under $dir - the suite did not run (compile error?) or" >&2
-  echo "  reports.junitXml.outputLocation is redirected. Not gating on absent results." >&2
-  exit 1
-fi
-foundry-flaky gate "$dir" flaky-baseline.json
-'''
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" test:flaky'
 
 # Codemap drift check (advisory auxiliary, deliberately not in `gate` or `lint`): every
 # citation in docs/codemap/*.md must still resolve, and each slice prints how many commits
@@ -220,112 +227,31 @@ foundry-flaky gate "$dir" flaky-baseline.json
 description = "Advisory: codemap citations still resolve, and how stale each slice is"
 run = "codemap-check"
 
+# Enable dependencyLocking { lockAllConfigurations() } in build.gradle.kts.
 [tasks.audit]
 description = "Dependency CVEs via osv-scanner over a Gradle lockfile (needs osv-scanner on PATH), and secrets (gitleaks)"
-# Enable dependencyLocking { lockAllConfigurations() } in build.gradle.kts; the
-# lockfile is generated on demand (gitignored) so lock drift never breaks the gate.
-# The secret scan covers the working tree as git sees it (tracked and untracked files,
-# minus .gitignore'd ones), so a key is caught before it is committed. It copies that
-# tree out through a throwaway index rather than running `gitleaks dir .` directly,
-# which would also read ignored dependency trees (.venv, vendor/, build output) whose
-# bundled example keys fail the gate on day one. The repo-root .gitleaks.toml is passed
-# explicitly because a package-level mise.toml runs from the package dir, where gitleaks
-# would not find it. SAST stays in CI (security.yml).
-run = [
-    "./gradlew dependencies --write-locks",
-    "osv-scanner --lockfile=gradle.lockfile",
-    '''
-set -eu
-root=$(git rev-parse --show-toplevel)
-prefix=$(git rev-parse --show-prefix)
-set --
-if [ -f "$root/.gitleaks.toml" ]; then set -- --config "$root/.gitleaks.toml"; fi
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-idx=$(git rev-parse --git-path index)
-if [ -f "$idx" ]; then cp "$idx" "$tmp/index"; fi
-GIT_INDEX_FILE="$tmp/index" git -c core.safecrlf=false add -A -- .
-GIT_INDEX_FILE="$tmp/index" git checkout-index -a --prefix="$tmp/tree/"
-cd "$tmp/tree/$prefix"
-gitleaks dir --no-banner --redact "$@" .
-''',
-]
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" audit'
 
-# no-`var` is a ratchet-scoped check: it must fail only on *new* `var`, never on legacy.
-# It diffs from the merge-base of a base ref with HEAD - pre-existing `var` is untouched
-# until its file is edited. The base ref is FOUNDRY_BASE_REF (the ratchet base, distinct
-# from FOUNDRY_SINCE's speed signal), defaulting to origin/main for local runs; CI sets
-# it to the PR base SHA, since origin/main isn't a reliable ref in a PR checkout. An
-# unresolvable base skips (CI enforces from a full-history checkout, so it's authoritative).
-# Folded into `lint` above - no separate CI job needed. --relative keeps the paths
-# package-relative in a monorepo package, or the src/main/java filter matches nothing.
 [tasks.novar]
 description = "no-`var` on changed Java (ratchet base = FOUNDRY_BASE_REF, default origin/main). Tag exceptions `// foundry-allow-var: reason`."
-depends = ["setup:pmd"]
-run = '''
-set -eu
-mb=$(git merge-base "${FOUNDRY_BASE_REF:-origin/main}" HEAD 2>/dev/null || true)
-if [ -z "$mb" ]; then echo "novar: cannot resolve base '${FOUNDRY_BASE_REF:-origin/main}'; skipping"; exit 0; fi
-files=$(git diff --name-only --relative --diff-filter=ACMR "$mb" 2>/dev/null | grep -E '^src/main/java/.*\.java$' || true)
-if [ -z "$files" ]; then echo "novar: no changed main Java files"; exit 0; fi
-set --
-for f in $files; do set -- "$@" "-d=$f"; done
-pmd check "$@" -R config/pmd/no-var.xml -f text --no-progress --suppress-marker foundry-allow-var
-'''
+depends = ["setup:foundry-scripts", "setup:pmd"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" novar'
 
-# Provision the pinned habit-hooks (core + Java plugin, same version) into a per-plugin
-# venv. Auxiliary (tier c), like setup:pmd - not a contract verb, run via postinstall on
-# `mise install`. Per-plugin dir so a multi-stack machine never reuses another repo's venv.
+# Provision the pinned habit-hooks (core + language plugin, same version) into a per-plugin
+# venv. Auxiliary (tier c), run via the postinstall hook on `mise install`.
 [tasks."setup:habit-hooks"]
 description = "Install the pinned habit-hooks + Java plugin into a venv (PMD-backed smell detector)"
-run = '''
-set -eu
-dst="$HOME/.local/opt/$HABIT_HOOKS_PLUGIN-$HABIT_HOOKS_VERSION"
-py=""
-for c in python3 python; do
-  if command -v "$c" >/dev/null 2>&1 && "$c" --version >/dev/null 2>&1; then py="$c"; break; fi
-done
-if [ -z "$py" ]; then echo "setup:habit-hooks: no working python3/python on PATH; skipping (install Python to run smells)"; exit 0; fi
-bin="$dst/bin"; [ -d "$bin" ] || bin="$dst/Scripts"
-if "$bin/habit-hooks" --version >/dev/null 2>&1; then exit 0; fi
-echo "Installing $HABIT_HOOKS_PLUGIN + habit-hooks $HABIT_HOOKS_VERSION -> $dst"
-rm -rf "$dst"
-"$py" -m venv "$dst"
-bin="$dst/bin"; [ -d "$bin" ] || bin="$dst/Scripts"
-"$bin/pip" install --disable-pip-version-check "habit-hooks==$HABIT_HOOKS_VERSION" "$HABIT_HOOKS_PLUGIN==$HABIT_HOOKS_VERSION"
-'''
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" setup:habit-hooks'
 
-# Structural smells (PMD via habit-hooks), folded into `lint` above (tier b, like novar).
-# This is the same check CI's habits job runs, so `gate` is the same oracle locally and in
-# CI. --branch scopes to files changed vs the ratchet base (FOUNDRY_BASE_REF, default
-# origin/main; CI sets the PR base SHA). Degrades gracefully (skip) with no .habit-hooks
-# config/snooze or an unresolvable base; FAILS only when a config + baseline exist but
-# habit-hooks isn't on PATH (a broken setup - run `mise install`).
+# Structural smells on changed files (habit-hooks --branch), folded into `lint` (tier b):
+# the same check CI's habits job runs, so `gate` is the same oracle locally and in CI.
+# The Java sensor shells out to PMD, so provision both.
 [tasks.smells]
 description = "Structural smells on changed files (habit-hooks --branch); folded into lint"
-# The Java sensor shells out to PMD, so provision both. (Via `lint` novar already pulls
-# setup:pmd first; naming it here keeps a direct `mise run smells` honest too.)
-depends = ["setup:pmd", "setup:habit-hooks"]
-run = '''
-set -eu
-dst="$HOME/.local/opt/$HABIT_HOOKS_PLUGIN-$HABIT_HOOKS_VERSION"
-hh="$dst/bin/habit-hooks"; [ -x "$hh" ] || hh="$dst/Scripts/habit-hooks.exe"
-if [ ! -f .habit-hooks/config.toml ]; then echo "smells: no .habit-hooks/config.toml; skipping"; exit 0; fi
-if [ ! -f .habit-hooks/snooze.json ]; then m="smells: no snooze baseline yet (run bootstrap); structural smells are NOT being checked"; echo "$m"; if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::warning::$m"; fi; exit 0; fi
-mb=$(git merge-base "${FOUNDRY_BASE_REF:-origin/main}" HEAD 2>/dev/null || true)
-if [ -z "$mb" ]; then echo "smells: cannot resolve base '${FOUNDRY_BASE_REF:-origin/main}'; skipping"; exit 0; fi
-[ -x "$hh" ] || { echo "smells: pinned habit-hooks not found at $dst (run 'mise install')" >&2; exit 1; }
-echo "smells: $("$hh" --version) --branch base=$mb"
-# foundry-smells runs the same habit-hooks pipeline but tees the sensor JSON to emit
-# per-smell counts for loop-report; the gate decision is identical. It falls back to
-# habit-hooks directly until it is in the scripts cache (added to setup:foundry-scripts
-# at the next ref bump), so this never breaks while the pin catches up.
-if command -v foundry-smells > /dev/null 2>&1; then
-  foundry-smells "$hh" --branch "$mb"
-else
-  "$hh" --branch "$mb"
-fi
-'''
+depends = ["setup:foundry-scripts", "setup:pmd", "setup:habit-hooks"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" smells'
 
 # SpotBugs bytecode analysis - auxiliary, opt-in, NOT one of the six contract verbs
 # and NOT in `gate` (like `novar`, `arch`, `setup:pmd`). The gate.yml facade runs this

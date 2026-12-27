@@ -10,7 +10,6 @@ import json
 import os
 import shutil
 import subprocess
-import tomllib
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
@@ -177,17 +176,16 @@ def _shim(d, name, body):
 
 
 class TestTsFlakyTask:
-    """mise/ts.toml test:flaky run against shim `vitest` / `foundry-flaky` binaries."""
+    """The ts test:flaky body (`foundry-task test:flaky`) against shim `vitest` / `foundry-flaky`."""
 
-    RUN = tomllib.loads((SCRIPT.parent.parent / "mise" / "ts.toml").read_text(encoding="utf-8"))[
-        "tasks"]["test:flaky"]["run"]
+    TASK = SCRIPT.parent / "foundry-task"
 
     def run_task(self, tmp_path, vitest_body):
         bin_dir = tmp_path / "bin"; bin_dir.mkdir()
         _shim(bin_dir, "vitest", vitest_body)
         _shim(bin_dir, "foundry-flaky", 'echo called > gate-called; exit 0')
-        env = {**os.environ, "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"]}
-        return subprocess.run([_bash(), "-c", self.RUN], cwd=tmp_path, env=env,
+        env = {**os.environ, "FOUNDRY_STACK": "ts", "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"]}
+        return subprocess.run([_bash(), str(self.TASK), "test:flaky"], cwd=tmp_path, env=env,
                               capture_output=True, text=True)
 
     def test_stale_report_is_not_reused_when_vitest_writes_none(self, tmp_path):

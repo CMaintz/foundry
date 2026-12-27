@@ -252,36 +252,67 @@ one, add it to the regex in the same change. The default regex is duplicated in
 ## 8. Provisioning - what is cached, not vendored
 
 The north star is that a consumer vendors as little as possible, so upstream fixes
-flow without a re-sync. Two things are fetched at a pinned ref rather than copied
+flow without a re-sync. Three things are fetched at a pinned ref rather than copied
 into each repo:
 
-- **The gate scripts** (`foundry-verb-wrap`, `foundry-flaky`,
-  `npm-audit-ratchet.mjs`), plus the advisory `codemap-check`. Each template has a
+- **The task bodies and gate scripts.** `foundry-task` holds the body of every
+  verb and auxiliary task for every stack; `FOUNDRY_STACK` in the repo's
+  `mise.toml` picks the stack. Alongside it come `foundry-verb-wrap`,
+  `foundry-flaky`, `foundry-smells`, `npm-audit-ratchet.mjs`, the advisory
+  `codemap-check` and `foundry-explain` with its rule catalog. Each template has a
   `setup:foundry-scripts` task that fetches them into
-  `$HOME/.local/opt/foundry-scripts-<FOUNDRY_SCRIPTS_REF>` and puts that directory
-  on `_.path` **cache-first**. The template carries a sha256 per script, and every
-  run checks each script against it, cached or not: a mismatching cache entry is
-  re-fetched, and a download that still does not match (a moved tag, a proxy page,
-  a truncated write) is refused and the task fails. Downloads go to a per-run temp
-  file and are moved into place only once verified, so parallel worktrees sharing
-  `$HOME` never see a partial file. A verified cache needs no network; a ref bump
-  needs it once. `FOUNDRY_SCRIPTS_REF` is deliberately not Renovate-tracked:
-  Renovate cannot compute the digests, so its bump could only fail closed. Moving
-  the pin means copying the digest lines from the template at the new tag along
-  with it. `cut-release.sh` writes both the pin and
-  the digests into the release commit, so a template at a tag pins itself. Which scripts a
-  stack fetches differs: every stack fetches verb-wrap, flaky and codemap-check, and
-  ts also fetches npm-audit-ratchet.mjs.
+  `$HOME/.local/opt/foundry-scripts-<FOUNDRY_SCRIPTS_REF>` **cache-first**. The
+  template carries a sha256 per file, and every run checks each file against it,
+  cached or not: a mismatching cache entry is re-fetched (a transient HTTP error or
+  reset is retried three times first), and a download that still does not match (a moved tag, a proxy page, a truncated write) is refused and the
+  task fails. Downloads go to a per-run temp file and are moved into place only once
+  verified, so parallel worktrees sharing `$HOME` never see a partial file. A
+  verified cache needs no network; a ref bump needs it once. Every task that runs
+  `foundry-task` depends on `setup:foundry-scripts` and calls the script by its full
+  cache path (mise appends `_.path`, so a copy elsewhere on `PATH` would win), so the
+  body that runs is always the verified one; a script `foundry-task` needs that is
+  missing from the cache fails as "Foundry scripts not provisioned", not as a verb error. The consumer's `mise.toml` keeps one
+  `run` line per task plus tool pins and env; a repo that needs a different body
+  replaces its line with its own commands and stops receiving fixes for that task.
+  Which files a stack fetches differs: every stack fetches `foundry-task`,
+  verb-wrap, flaky, codemap-check and explain; ts, java, php and dotnet add
+  `foundry-smells`, and ts adds `npm-audit-ratchet.mjs`.
 - **`ruleset_guard.py`**. The security and ratchet workflows sparse-checkout it from
   `job.workflow_repository @ job.workflow_sha` into `.foundry/`, so the guard logic
   and the workflow that runs it always move together at the exact pinned ref.
+- **`foundry-bump`**, run by the reusable `foundry-bump.yml` the same way.
+
+**Moving the pin.** `cut-release.sh` writes the pin and the digests into the release
+commit, so a template at a tag pins itself. Between a merge that adds a fetched script
+and the next release, `main`'s templates list that script's digest while still pinned to
+the previous tag, which lacks it: a repo scaffolded from `main` then fails
+`setup:foundry-scripts` with "not found at <ref>: the pin predates it". Cut a release
+right after such a merge. `FOUNDRY_SCRIPTS_REF` is deliberately not
+Renovate-tracked, since Renovate cannot compute the digests. Instead `foundry-init`
+scaffolds a daily `foundry-bump.yml` caller: when Foundry has a newer `vX.Y.Z` tag
+(found with `git ls-remote`, so the floating `vN` alias and branches never count) and
+the repo is pinned to an older `vX.Y.Z` tag (a SHA, branch or `vN` pin may be ahead, so
+it is left alone), it
+rewrites only the pin and the digest lines, copied from Foundry's template for the
+repo's stack at that tag, and opens one PR on a branch named for the release. A second
+run finds that release's PR, in any state, and opens nothing; a branch left with no PR
+gets one; an older open bump is closed in favour of the new one.
+Such a PR touches only `mise.toml`, so ruleset-guard's bundled check (ruleset file
+plus source) does not fire and it needs no label; the PR's own gate fetches the new
+scripts and refuses any whose digest is wrong. When a `mise.toml` change does come
+bundled with source, ruleset-guard's `pin-bump` check lets it through without
+`ruleset-change` only if it is a pure bump: it passes only a `mise.toml` change that moves the pin forward from one release tag to another and carries
+exactly that tag's digest lines for the file's `FOUNDRY_STACK`, checked against the
+template fetched from Foundry's `refs/tags/<tag>` (a branch of the same name cannot
+answer). Any other edit, a move to an older tag, or a failed fetch falls back to needing
+the label. Repos scaffolded before this layout migrate once: see [MIGRATION.md](./MIGRATION.md).
 
 Still vendored in a consumer (copied by `foundry-init.sh`, which never clobbers on
-re-run): `mise.toml`, `.habit-hooks/config.toml`, `.gitleaks.toml`, `renovate.json`
-(a two-line file that extends Foundry's shared preset), the language presets
-(tsconfig / ruff.toml / PMD rulesets / Directory.Build.props / .editorconfig), the
-caller workflows, and the coaching guides. The agent-only PR and loop scripts live
-in the plugin, not here, and are deliberately *not* vendored.
+re-run): `mise.toml` (one line per task, plus pins and env), `.habit-hooks/config.toml`,
+`.gitleaks.toml`, `renovate.json` (a two-line file that extends Foundry's shared preset),
+the language presets (tsconfig / ruff.toml / PMD rulesets / Directory.Build.props /
+.editorconfig), the caller workflows, and the coaching guides. The agent-only PR and loop
+scripts live in the plugin, not here, and are deliberately *not* vendored.
 
 ## 9. Telemetry - making the loop legible
 
@@ -502,6 +533,7 @@ radius* into separate workflow files, each composing foundry's reusable pieces:
 | `gate.yml` | `gate.yml` facade - `with: { stack, working_directory }`, once per package; includes structural smells | PR + push |
 | `security.yml` | `security.yml` facade - secrets + ruleset-guard + SAST in one call | PR + push |
 | `bootstrap.yml` | `bootstrap.yml` - baseline refresh | `workflow_dispatch` |
+| `foundry-bump.yml` | `foundry-bump.yml` - Foundry scripts pin bump (Section 8) | daily schedule |
 | `deploy.yml` | image publish / release - **push-to-main only** | push |
 
 Why split, not one file: `needs:` cannot cross workflow files, so unrelated jobs do
@@ -590,10 +622,10 @@ same six verbs and smell names, with nothing already built changing.
 - **`ruleset_paths` is a manual, duplicated invariant.** A new gate-defining file
   must be hand-added to the regex, which lives in two workflow files. Forget it and
   widening that file slips the guard.
-- **Pins are hand-maintained across many files.** `HABIT_HOOKS_VERSION`,
-  `FOUNDRY_SCRIPTS_REF`, and the PMD version live in templates, facade input
-  defaults, and Renovate comments that must agree. A current example of the drift
-  risk: the `gate.yml` facade default PMD version and the `mise/java.toml` pin do not
+- **Pins are hand-maintained across many files.** `HABIT_HOOKS_VERSION` and the PMD
+  version live in templates, facade input defaults, and Renovate comments that must
+  agree (`FOUNDRY_SCRIPTS_REF` moves through `foundry-bump`, Section 8). A current
+  example of the drift risk: the `gate.yml` facade default PMD version and the `mise/java.toml` pin do not
   match.
 - **The PR-create guard is a guardrail, not a boundary** (Section 10): a different
   tool or a direct script call sidesteps it. The real stop is required CI checks.

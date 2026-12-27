@@ -16,12 +16,15 @@ gitleaks = "8.24.3" # audit's secret scan
 # workflow's `habit_hooks_version` default (1.5.0).
 HABIT_HOOKS_VERSION = "1.5.0"
 HABIT_HOOKS_PLUGIN = "habit-hooks-typescript"
-# The Foundry scripts (foundry-verb-wrap, foundry-flaky, npm-audit-ratchet.mjs,
-# codemap-check, foundry-explain and its rule catalog) are provisioned by
-# setup:foundry-scripts into a cache dir at this ref, not vendored into the repo (see that
-# task for why).
+# The Foundry scripts (foundry-task with the task bodies, foundry-verb-wrap,
+# foundry-flaky, npm-audit-ratchet.mjs, codemap-check, foundry-explain and its rule
+# catalog) are provisioned by setup:foundry-scripts into a cache dir at this ref, not
+# vendored into the repo (see that task for why).
 # Not Renovate-tracked: a bump must carry that tag's sha256 lines in setup:foundry-scripts,
-# which Renovate cannot compute.
+# which Renovate cannot compute. The foundry-bump workflow opens that PR instead.
+# The stack whose bodies foundry-task runs; the foundry-bump workflow and ruleset-guard
+# also read it to pick the template whose digest lines this file must carry.
+FOUNDRY_STACK = "ts"
 FOUNDRY_SCRIPTS_REF = "v2.14.0"
 
 # Put local binaries on PATH so tasks call `eslint`, not `npx eslint`; the habit-hooks venv
@@ -83,7 +86,7 @@ FOUNDRY_SMELLS = "{{config_root}}/.foundry/smells.json"
 [hooks]
 # Provision the pinned tools on `mise install` (local and CI alike). Array form runs them
 # in order; each no-ops on a warm install.
-postinstall = ["mise run setup:habit-hooks", "mise run setup:foundry-scripts"]
+postinstall = ["mise run setup:foundry-scripts", "mise run setup:habit-hooks"]
 
 # Fetch the pinned Foundry scripts into a cache dir instead of copying them into the repo
 # (agent/CI plumbing, not the repo's code; a copy drifts and needs a re-sync on every bump).
@@ -98,10 +101,11 @@ run = '''
 set -eu
 # <file> <sha256 of that file at FOUNDRY_SCRIPTS_REF>, one per line. A bare name is
 # scripts/<name>; a path (the rule catalog) is fetched from there, cached by basename.
-# foundry-smells joins this list at the next FOUNDRY_SCRIPTS_REF bump (once a tag ships
-# it); until then the `smells` task falls back to habit-hooks directly. Do NOT add a
-# comment inside the quoted block below - `read -r s want` would try to fetch it.
+# Do NOT add a comment inside the quoted block below - `read -r s want` would try to
+# fetch it.
 scripts='
+foundry-smells 00a4a273764ead682410a8588f1c5c61351f148af22fb9d6c4ce2fcce07035e7
+foundry-task b9fdc9e7ad87fc2b4a0ea549779373826a302be46ada1b90f6e60918ca455e1f
 foundry-verb-wrap bec5e917c13c22ed534ea0a3a49e33b099be35f05d8fc39473b0bd960fc4bf0e
 foundry-flaky 7636b33a80f8d73857f10dc909592681dd2d0f16fa798fb3f6cf4f12868af424
 npm-audit-ratchet.mjs 169376a3227c5806f7438ef8641d2b5d5460d78a704c87e639fb176350f09cdb
@@ -114,6 +118,15 @@ dst="$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF"
 base="https://raw.githubusercontent.com/CMaintz/foundry/$FOUNDRY_SCRIPTS_REF"
 # sha256sum ships with Linux and Git Bash; macOS has only shasum.
 digest() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+# Retry what a CDN hiccup looks like: --retry covers a 503 or a timeout, and
+# --retry-all-errors (curl 7.71+) a reset connection too. An older curl rejects that flag,
+# so it is passed only when this curl lists it.
+set -- --retry 3 --retry-delay 2
+old_curl=""
+case "$(curl --help all 2>/dev/null; curl --help 2>/dev/null)" in
+  *--retry-all-errors*) set -- "$@" --retry-all-errors ;;
+  *) old_curl=" (this curl has no --retry-all-errors, so a reset connection was not retried; curl 7.71+ retries it)" ;;
+esac
 mkdir -p "$dst"
 while read -r s want; do
   [ -n "$s" ] || continue
@@ -123,9 +136,24 @@ while read -r s want; do
   # A per-run temp file, moved into place only once verified: concurrent runs (parallel
   # worktrees share $HOME) never write into each other's download or expose a partial one.
   tmp=$(mktemp "$dst/.$f.XXXXXX")
-  if ! curl -fsSL "$base/$src" -o "$tmp"; then
+  # No --fail, so a 404 (the script is not at that ref) is told apart from a network
+  # failure. A retried download is still digest-checked below.
+  if ! code=$(curl -sSL "$@" -w '%{http_code}' "$base/$src" -o "$tmp"); then
     rm -f "$tmp"
-    echo "setup:foundry-scripts: cannot fetch $s at $FOUNDRY_SCRIPTS_REF (network needed once per ref)" >&2
+    echo "setup:foundry-scripts: cannot reach $base to fetch $s (network needed once per ref)$old_curl" >&2
+    exit 1
+  fi
+  if [ "$code" = 404 ]; then
+    rm -f "$tmp"
+    echo "setup:foundry-scripts: $s not found at $FOUNDRY_SCRIPTS_REF: the pin predates it." >&2
+    echo "  This template lists a script that ref does not ship. Move FOUNDRY_SCRIPTS_REF and its" >&2
+    echo "  digest lines to a Foundry release that has it (the foundry-bump PR does)." >&2
+    exit 1
+  fi
+  # A file:// base (a local mirror) reports 000 for a file it served.
+  if [ "$code" != 200 ] && [ "$code" != 000 ]; then
+    rm -f "$tmp"
+    echo "setup:foundry-scripts: fetching $s at $FOUNDRY_SCRIPTS_REF got HTTP $code$old_curl" >&2
     exit 1
   fi
   got=$(digest "$tmp")
@@ -143,240 +171,77 @@ $scripts
 EOF
 '''
 
+# Every task whose `run` calls foundry-task gets its body from that script, which
+# setup:foundry-scripts caches and sha256-checks at FOUNDRY_SCRIPTS_REF, so a fix to a body
+# reaches this repo with a pin bump instead of a hand edit here. Each depends on
+# setup:foundry-scripts so the script is verified before it runs, and calls it by its full
+# cache path: mise appends _.path, so a copy elsewhere on PATH would otherwise shadow the
+# pinned one. To change what a task runs, replace its `run` line with your own commands;
+# foundry-task's comments say what each body checks and why.
+
+# Prunes eslint-suppressions.json after fixing, so the baseline only ever shrinks.
 [tasks.fix]
 description = "Auto-fix what is mechanically fixable; never opinionated"
-# The prune pass drops suppressions whose violation no longer exists, which is
-# what makes the baseline a one-way ratchet: fix an `any`, and it can never be
-# silently re-suppressed. ESLint writes the baseline in its own layout with no final
-# newline, after prettier has run, and creates an empty one when the repo has none;
-# either fails the next `prettier --check`. So prune only an existing baseline, then
-# format it.
-run = [
-    "prettier --write .",
-    # Without the flag, a suppression the fix made stale exits 2 and mise stops here,
-    # so the prune below never ran and the baseline never shrank.
-    "eslint . --fix --pass-on-unpruned-suppressions",
-    '''
-set -eu
-if [ -f eslint-suppressions.json ]; then
-  eslint . --prune-suppressions
-  prettier --write eslint-suppressions.json
-fi
-''',
-]
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" fix'
 
-# Provision the pinned habit-hooks (core + language plugin, same version) into a
-# per-plugin venv. Auxiliary (tier c), like setup:pmd - not a contract verb, not in
-# `gate` directly; it runs via the postinstall hook on `mise install`. Per-plugin dir
-# so a multi-stack machine never reuses the ts venv for a java repo (wrong plugin).
+# Provision the pinned habit-hooks (core + language plugin, same version) into a per-plugin
+# venv. Auxiliary (tier c), run via the postinstall hook on `mise install`.
 [tasks."setup:habit-hooks"]
 description = "Install the pinned habit-hooks + language plugin into a venv (smell detector)"
-run = '''
-set -eu
-dst="$HOME/.local/opt/$HABIT_HOOKS_PLUGIN-$HABIT_HOOKS_VERSION"
-py=""
-for c in python3 python; do
-  if command -v "$c" >/dev/null 2>&1 && "$c" --version >/dev/null 2>&1; then py="$c"; break; fi
-done
-if [ -z "$py" ]; then echo "setup:habit-hooks: no working python3/python on PATH; skipping (install Python to run smells)"; exit 0; fi
-bin="$dst/bin"; [ -d "$bin" ] || bin="$dst/Scripts"
-if "$bin/habit-hooks" --version >/dev/null 2>&1; then exit 0; fi
-echo "Installing $HABIT_HOOKS_PLUGIN + habit-hooks $HABIT_HOOKS_VERSION -> $dst"
-rm -rf "$dst"
-"$py" -m venv "$dst"
-bin="$dst/bin"; [ -d "$bin" ] || bin="$dst/Scripts"
-"$bin/pip" install --disable-pip-version-check "habit-hooks==$HABIT_HOOKS_VERSION" "$HABIT_HOOKS_PLUGIN==$HABIT_HOOKS_VERSION"
-'''
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" setup:habit-hooks'
 
-# Structural smells, folded into `lint` below (tier b - verb composition, like novar).
-# This is the same check CI's habits job runs; running it in `lint` makes `gate` the
-# same oracle locally as in CI. It calls the pinned venv binary by its full path (not
-# `habit-hooks` from PATH): mise APPENDS _.path, so an unpinned global install would
-# otherwise shadow the pin - calling the venv directly is what makes the version pin real.
-# --branch scopes to files changed vs the ratchet base (FOUNDRY_BASE_REF, default
-# origin/main; CI sets the PR base SHA) - unchanged files are already covered by the snooze
-# baseline. Degrades gracefully: skip when there's no .habit-hooks config or snooze
-# baseline, or the base can't be resolved. It only FAILS hard when a config + baseline
-# exist but the pinned habit-hooks is missing - a broken setup (run `mise install`), and
-# CONTRACT says divergence is a bug, not a thing to skip.
+# Structural smells on changed files (habit-hooks --branch), folded into `lint` (tier b):
+# the same check CI's habits job runs, so `gate` is the same oracle locally and in CI.
 [tasks.smells]
 description = "Structural smells on changed files (habit-hooks --branch); folded into lint"
-depends = ["setup:habit-hooks"]
-run = '''
-set -eu
-dst="$HOME/.local/opt/$HABIT_HOOKS_PLUGIN-$HABIT_HOOKS_VERSION"
-hh="$dst/bin/habit-hooks"; [ -x "$hh" ] || hh="$dst/Scripts/habit-hooks.exe"
-if [ ! -f .habit-hooks/config.toml ]; then echo "smells: no .habit-hooks/config.toml; skipping"; exit 0; fi
-if [ ! -f .habit-hooks/snooze.json ]; then m="smells: no snooze baseline yet (run bootstrap); structural smells are NOT being checked"; echo "$m"; if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::warning::$m"; fi; exit 0; fi
-mb=$(git merge-base "${FOUNDRY_BASE_REF:-origin/main}" HEAD 2>/dev/null || true)
-if [ -z "$mb" ]; then echo "smells: cannot resolve base '${FOUNDRY_BASE_REF:-origin/main}'; skipping"; exit 0; fi
-[ -x "$hh" ] || { echo "smells: pinned habit-hooks not found at $dst (run 'mise install')" >&2; exit 1; }
-echo "smells: $("$hh" --version) --branch base=$mb"
-# foundry-smells runs the same habit-hooks pipeline but tees the sensor JSON to emit
-# per-smell counts for loop-report; the gate decision is identical. It falls back to
-# habit-hooks directly until it is in the scripts cache (added to setup:foundry-scripts
-# at the next ref bump), so this never breaks while the pin catches up.
-if command -v foundry-smells > /dev/null 2>&1; then
-  foundry-smells "$hh" --branch "$mb"
-else
-  "$hh" --branch "$mb"
-fi
-'''
+depends = ["setup:foundry-scripts", "setup:habit-hooks"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" smells'
 
+# eslint (stale suppressions fail too) + prettier --check, then `mise run smells`. Honours
+# FOUNDRY_SINCE (see [env]): changed files only at the fast placements, whole-tree in CI.
 [tasks.lint]
 description = "Formatting, style and smells; non-mutating"
-# Fails on new violations AND on stale suppressions, so the baseline cannot rot.
-# eslint-suppressions.json holds the accepted debt - it is committed, and it may
-# only ever shrink. Never add to it by hand; never delete it to make lint pass.
-# prettier --check fails on any unformatted file, so drift can't reach main and later
-# leak into an unrelated branch through `mise run fix`.
-# Honours FOUNDRY_SINCE (see [env]): scoped to changed files at the fast placements,
-# whole-tree in CI. Both checks are file-local, so scoping is safe; the whole-tree CI
-# run still catches stale suppressions repo-wide. prettier gets every changed file
-# (--ignore-unknown skips types it can't format), eslint only the JS/TS ones.
-# --relative because a monorepo package's mise.toml runs from the package dir, where
-# repo-root paths name nothing. `xargs -0` rather than `-d`, which BSD/macOS lacks.
-# Array form: the eslint/prettier block + the structural-smell check (`mise run smells`),
-# each a separate command run in order.
-run = ['''
-set -eu
-whole() { eslint .; prettier --check .; }
-if [ -z "${FOUNDRY_SINCE+x}" ]; then whole; exit 0; fi
-base="${FOUNDRY_SINCE:-origin/main}"
-mb=$(git merge-base "$base" HEAD 2>/dev/null || true)
-if [ -z "$mb" ]; then echo "changed-scope lint: cannot resolve '$base'; whole-tree"; whole; exit 0; fi
-changed=$(git diff --name-only --relative --diff-filter=ACMR "$mb" 2>/dev/null || true)
-untracked=$(git ls-files --others --exclude-standard 2>/dev/null || true)
-files=$(printf '%s\n%s\n' "$changed" "$untracked" | sort -u | sed '/^$/d')
-if [ -z "$files" ]; then echo "changed-scope lint: nothing changed since $mb"; exit 0; fi
-js=$(printf '%s\n' "$files" | grep -E '\.(ts|tsx|js|cjs|mjs)$' || true)
-if [ -n "$js" ]; then printf '%s\n' "$js" | tr '\n' '\0' | xargs -0 eslint; fi
-printf '%s\n' "$files" | tr '\n' '\0' | xargs -0 prettier --check --ignore-unknown
-''', "mise run smells"]
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" lint'
 
+# `tsc -b`, refusing to run without a tsconfig.json, then `deno check` over
+# FOUNDRY_DENO_PATHS. On a framework, replace the line with its checker (`astro check`,
+# `vue-tsc --noEmit`, `svelte-check`) but keep a tsconfig guard: without one those exit 0
+# having checked only their own file types. presets/typecheck/tsconfig.json is the start.
 [tasks.typecheck]
 description = "Static types (tsc over tsconfig.json; deno check over Deno code)"
-# Works as a pure check when the tsconfigs set noEmit. If yours emit, use
-# `tsc --noEmit -p tsconfig.json` instead. On a framework, swap `tsc -b` for its
-# checker (`astro check`, `vue-tsc --noEmit`, `svelte-check`), but keep the tsconfig
-# guard: without a tsconfig those checkers still exit 0 after checking only their own
-# file types, so plain .ts files and tests are never type-checked.
-# presets/typecheck/tsconfig.json is the starting point (foundry-init copies it).
-#
-# Deno code (Supabase Edge Functions, Deno scripts) is outside the tsconfig program:
-# it has Deno's globals and npm:/jsr:/URL imports. List its directories in
-# FOUNDRY_DENO_PATHS (see [env]) and pin `deno` in [tools]; it is checked with
-# `deno check`. If Deno code is found and FOUNDRY_DENO_PATHS is unset, the verb fails
-# rather than silently skipping it.
-run = '''
-set -eu
-if [ ! -f tsconfig.json ]; then
-  echo "typecheck: no tsconfig.json in $(pwd), so no TypeScript would be checked." >&2
-  echo "  Copy presets/typecheck/tsconfig.json from Foundry (or extend your framework's strict preset)." >&2
-  exit 1
-fi
-tsc -b
-if [ -n "${FOUNDRY_DENO_PATHS:-}" ]; then
-  # Unquoted on purpose: a space-separated list of directories/files.
-  exec deno check $FOUNDRY_DENO_PATHS
-fi
-deno_code=$(git ls-files -- 'supabase/functions/*.ts' '*deno.json' '*deno.jsonc' 2>/dev/null | head -n 1)
-if [ -n "$deno_code" ]; then
-  echo "typecheck: Deno code found ($deno_code) but FOUNDRY_DENO_PATHS is unset, so it is not type-checked." >&2
-  echo "  Set FOUNDRY_DENO_PATHS in mise.toml [env] (e.g. \"supabase/functions\") and pin deno in [tools]." >&2
-  exit 1
-fi
-'''
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" typecheck'
 
+# vitest with coverage; with FOUNDRY_SINCE set, only the affected tests and no floor.
 [tasks.test]
 description = "Tests with coverage floor"
-# FOUNDRY_SINCE unset (CI / final gate): full suite + coverage floor - the oracle.
-# FOUNDRY_SINCE set (in-loop / pre-push): only tests affected by the changeset, via
-# vitest's module graph, and WITHOUT the coverage floor - coverage is a whole-tree
-# property, so it's enforced on the unset path only. Unresolvable ref ⇒ full suite.
-run = '''
-set -eu
-if [ -z "${FOUNDRY_SINCE+x}" ]; then exec vitest run --coverage; fi
-base="${FOUNDRY_SINCE:-origin/main}"
-mb=$(git merge-base "$base" HEAD 2>/dev/null || true)
-if [ -z "$mb" ]; then echo "changed-scope test: cannot resolve '$base'; full suite"; exec vitest run --coverage; fi
-exec vitest run --changed "$mb"
-'''
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" test'
 
+# Ratcheted npm audit (.audit-allowlist.json may only shrink), then the gitleaks scan.
 [tasks.audit]
 description = "Dependency vulnerabilities and secrets (gitleaks). SAST runs in CI only (security.yml)"
-# Ratcheted npm audit: fails on any critical NOT in .audit-allowlist.json, and on stale
-# allowlist entries - so accepted CVE debt can only shrink, exactly like eslint
-# suppressions or the habit-hooks snooze baseline. npm audit has no native per-advisory
-# ignore, so this is how you accept ONE genuinely-unfixable critical with justification
-# without silencing the whole check. With no allowlist file it behaves like plain
-# `npm audit --audit-level=critical` (fails on any critical). Prefer fixing (npm audit
-# fix, or a targeted `overrides` entry) over accepting. The ratchet script is cached by
-# setup:foundry-scripts; address it through $HOME in plain shell, NOT a mise `{{...}}`
-# template, because on Windows a templated path carries backslashes bash would strip.
-# The pipe hands the script npm's JSON so `npm` resolves in the shell.
-# The secret scan covers the working tree as git sees it (tracked and untracked files,
-# minus .gitignore'd ones), so a key is caught before it is committed. It copies that
-# tree out through a throwaway index rather than running `gitleaks dir .` directly,
-# which would also read ignored dependency trees (.venv, vendor/, build output) whose
-# bundled example keys fail the gate on day one. The repo-root .gitleaks.toml is passed
-# explicitly because a package-level mise.toml runs from the package dir, where gitleaks
-# would not find it. SAST stays in CI (security.yml).
-run = [
-    'npm audit --json | node "$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/npm-audit-ratchet.mjs" --level=critical --allowlist=.audit-allowlist.json',
-    '''
-set -eu
-root=$(git rev-parse --show-toplevel)
-prefix=$(git rev-parse --show-prefix)
-set --
-if [ -f "$root/.gitleaks.toml" ]; then set -- --config "$root/.gitleaks.toml"; fi
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-idx=$(git rev-parse --git-path index)
-if [ -f "$idx" ]; then cp "$idx" "$tmp/index"; fi
-GIT_INDEX_FILE="$tmp/index" git -c core.safecrlf=false add -A -- .
-GIT_INDEX_FILE="$tmp/index" git checkout-index -a --prefix="$tmp/tree/"
-cd "$tmp/tree/$prefix"
-gitleaks dir --no-banner --redact "$@" .
-''',
-]
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" audit'
 
-# Architecture fitness (opt-in, tier-c auxiliary until you adopt it). Enforces YOUR
-# layer map + no cycles via dependency-cruiser (needs `dependency-cruiser` installed).
-# Whole-graph, so NOT changed-scoped - a cycle can be formed by an unrelated edge.
-# To adopt: fill the layer map in .dependency-cruiser.cjs (from presets/arch/), generate
-# the shrink-only baseline once, then fold `mise run arch` into `lint`. Walkthrough:
-# presets/arch/SETUP.md; design: docs/designs/arch-fitness.md. Architecture-agnostic -
-# hexagonal is just the default map.
+# Architecture fitness (opt-in, tier-c auxiliary until you adopt it): YOUR layer map + no
+# cycles via dependency-cruiser. To adopt: fill .dependency-cruiser.cjs (from presets/arch/),
+# generate the baseline once, then fold `mise run arch` into `lint`. See presets/arch/SETUP.md.
 [tasks.arch]
 description = "Architecture fitness: no cross-layer imports, no cycles (dependency-cruiser)"
-run = '''
-set -eu
-cfg=".dependency-cruiser.cjs"
-base=".dependency-cruiser-known-violations.json"
-if [ ! -f "$cfg" ]; then echo "arch: no $cfg yet - copy presets/arch/ and fill your layer map"; exit 0; fi
-if [ -f "$base" ]; then
-  exec depcruise src --config "$cfg" --ignore-known "$base"
-fi
-exec depcruise src --config "$cfg"
-'''
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" arch'
 
-# Flaky-test triage (opt-in, tier-c auxiliary). Runs tests emitting a machine report,
-# then lets `foundry-flaky` drop QUARANTINED flakes (flaky-baseline.json) from the gate
-# decision while still printing them - a real failure still fails. Fold into `test` when
-# adopted; keep coverage on the main `test`. See designs/flake-triager.md. `foundry-flaky`
-# is on PATH via the setup:foundry-scripts cache dir.
+# Flaky-test triage (opt-in, tier-c auxiliary): quarantined flakes in flaky-baseline.json
+# are reported but do not gate; a real failure still fails. Fold into `test` when adopted.
+# See docs/designs/flake-triager.md.
 [tasks."test:flaky"]
 description = "Tests, with quarantined flakes reported but not gating (flaky-baseline.json)"
-run = '''
-set -eu
-mkdir -p .foundry
-rep=".foundry/vitest-report.json"
-rm -f "$rep"
-vitest run --reporter=json --outputFile="$rep" || true
-[ -f "$rep" ] || { echo "test:flaky: no vitest report at $rep - the run died before its reporter wrote (config error?); not gating on absent results." >&2; exit 1; }
-foundry-flaky gate "$rep" flaky-baseline.json
-'''
+depends = ["setup:foundry-scripts"]
+run = '"$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/foundry-task" test:flaky'
 
 # Codemap drift check (advisory auxiliary, deliberately not in `gate` or `lint`): every
 # citation in docs/codemap/*.md must still resolve, and each slice prints how many commits
