@@ -17,6 +17,22 @@
 # off inside them.
 set -eu
 
+# The scripts cache this file was fetched into, beside the other Foundry scripts.
+here=$(cd "$(dirname "$0")" && pwd)
+
+# need <file>... - fail with what is actually wrong when a script this task uses is not in
+# the cache: setup:foundry-scripts failing (mise logs a postinstall failure only as a
+# warning) would otherwise surface later as a verb error, e.g. a "vulnerable dependency".
+need() {
+  for f in "$@"; do
+    if [ ! -e "$here/$f" ]; then
+      echo "foundry-task: Foundry scripts not provisioned: $f is missing from $here." >&2
+      echo "  Run 'mise run setup:foundry-scripts' (it needs the network once per FOUNDRY_SCRIPTS_REF) and fix what it reports." >&2
+      exit 1
+    fi
+  done
+}
+
 # steps <fn>... - run each function in its own subshell, in order; the first failure ends
 # the task with its exit code, as a failing entry in a mise `run` array does.
 steps() {
@@ -91,7 +107,7 @@ smells() {
   if [ -z "$mb" ]; then echo "smells: cannot resolve base '${FOUNDRY_BASE_REF:-origin/main}'; skipping"; exit 0; fi
   [ -x "$hh" ] || { echo "smells: pinned habit-hooks not found at $dst (run 'mise install')" >&2; exit 1; }
   echo "smells: $("$hh" --version) --branch base=$mb"
-  if [ "${1:-}" = counts ]; then exec foundry-smells "$hh" --branch "$mb"; fi
+  if [ "${1:-}" = counts ]; then need foundry-smells; exec foundry-smells "$hh" --branch "$mb"; fi
   exec "$hh" --branch "$mb"
 }
 
@@ -107,6 +123,7 @@ flaky_report() {
   rm -f "$rep"
   "$@" || true
   [ -f "$rep" ] || { echo "test:flaky: no $format report at $rep - $why; not gating on absent results." >&2; exit 1; }
+  need foundry-flaky
   foundry-flaky gate "$rep" flaky-baseline.json
 }
 
@@ -123,6 +140,7 @@ flaky_gradle() {
     printf '%s\n' "test:flaky: no JUnit XML under $dir - the suite did not run (compile error?)$1" >&2
     exit 1
   fi
+  need foundry-flaky
   foundry-flaky gate "$dir" flaky-baseline.json
 }
 
@@ -213,10 +231,10 @@ ts_test() {
 # Ratcheted npm audit: fails on any critical NOT in .audit-allowlist.json, and on stale
 # allowlist entries, so accepted CVE debt can only shrink. With no allowlist file it
 # behaves like plain `npm audit --audit-level=critical`. The ratchet script sits beside
-# this one in the scripts cache; it is addressed through $HOME in plain shell because on
-# Windows a templated path carries backslashes the shell would strip.
+# this one in the scripts cache.
 ts_npm_audit() {
-  npm audit --json | node "$HOME/.local/opt/foundry-scripts-$FOUNDRY_SCRIPTS_REF/npm-audit-ratchet.mjs" --level=critical --allowlist=.audit-allowlist.json
+  need npm-audit-ratchet.mjs
+  npm audit --json | node "$here/npm-audit-ratchet.mjs" --level=critical --allowlist=.audit-allowlist.json
 }
 
 # Architecture fitness via dependency-cruiser: your layer map + no cycles. Whole-graph,
@@ -237,6 +255,7 @@ ts_flaky() {
   rm -f "$rep"
   vitest run --reporter=json --outputFile="$rep" || true
   [ -f "$rep" ] || { echo "test:flaky: no vitest report at $rep - the run died before its reporter wrote (config error?); not gating on absent results." >&2; exit 1; }
+  need foundry-flaky
   foundry-flaky gate "$rep" flaky-baseline.json
 }
 

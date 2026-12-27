@@ -263,14 +263,15 @@ into each repo:
   `setup:foundry-scripts` task that fetches them into
   `$HOME/.local/opt/foundry-scripts-<FOUNDRY_SCRIPTS_REF>` **cache-first**. The
   template carries a sha256 per file, and every run checks each file against it,
-  cached or not: a mismatching cache entry is re-fetched, and a download that still
-  does not match (a moved tag, a proxy page, a truncated write) is refused and the
+  cached or not: a mismatching cache entry is re-fetched (a transient HTTP error or
+  reset is retried three times first), and a download that still does not match (a moved tag, a proxy page, a truncated write) is refused and the
   task fails. Downloads go to a per-run temp file and are moved into place only once
   verified, so parallel worktrees sharing `$HOME` never see a partial file. A
   verified cache needs no network; a ref bump needs it once. Every task that runs
   `foundry-task` depends on `setup:foundry-scripts` and calls the script by its full
   cache path (mise appends `_.path`, so a copy elsewhere on `PATH` would win), so the
-  body that runs is always the verified one. The consumer's `mise.toml` keeps one
+  body that runs is always the verified one; a script `foundry-task` needs that is
+  missing from the cache fails as "Foundry scripts not provisioned", not as a verb error. The consumer's `mise.toml` keeps one
   `run` line per task plus tool pins and env; a repo that needs a different body
   replaces its line with its own commands and stops receiving fixes for that task.
   Which files a stack fetches differs: every stack fetches `foundry-task`,

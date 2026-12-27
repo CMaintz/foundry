@@ -23,10 +23,20 @@ FAKE_CURL = """#!/bin/sh
 # Minimal stand-in for `curl -fsSL <url> -o <file>`: serve the url's path below the ref
 # (scripts/x, presets/rules/y) from $FAKE_SERVED.
 [ -n "${FAKE_OFFLINE:-}" ] && exit 7
-url="" out=""
+url="" out="" retries=""
 while [ $# -gt 0 ]; do
-  case "$1" in -o) out="$2"; shift 2 ;; -*) shift ;; *) url="$1"; shift ;; esac
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --retry-all-errors) retries=1; shift ;;
+    --retry|--retry-delay) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
 done
+# FAKE_TRANSIENT: the first attempt gets a 503. Real curl retries that only with
+# --retry-all-errors (an HTTP error is not a "transient" error to plain --retry), so a
+# fetch without it fails the way the CI run did.
+[ -n "${FAKE_TRANSIENT:-}" ] && [ -z "$retries" ] && exit 22
 src="$FAKE_SERVED/${url#*/v0.0.0-test/}"
 [ -f "$src" ] || exit 22
 cat "$src" > "$out"
@@ -114,3 +124,10 @@ def test_verified_cache_needs_no_network(fetch):
     assert fetch.run().returncode == 0
     r = fetch.run(FAKE_OFFLINE="1")
     assert r.returncode == 0, r.stderr
+
+
+def test_transient_http_error_is_retried(fetch):
+    r = fetch.run(FAKE_TRANSIENT="1")
+    assert r.returncode == 0, r.stderr
+    for n in fetch.names:
+        assert fetch.cached(n) == served_bytes(n)

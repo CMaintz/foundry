@@ -102,3 +102,17 @@ def test_package_dir_honours_root_gitleaks_toml(repo, stubs):
     write(repo, ".gitleaks.toml", "[extend]\nuseDefault = true\n[allowlist]\npaths = ['''^src/fixture\\.txt$''']\n")
     code, out = audit(repo / "pkg", stubs)
     assert code == 0, out
+
+
+def test_unprovisioned_cache_fails_as_such_not_as_a_vulnerability(repo, stubs, tmp_path):
+    # A cache missing a script foundry-task needs (a failed fetch mise logged only as a
+    # warning) must say so, not run the auditor against a missing file.
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    shutil.copy(TASK, cache / "foundry-task")
+    env = {**os.environ, "FOUNDRY_STACK": "ts", "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}"}
+    r = subprocess.run([shutil.which("sh"), str(cache / "foundry-task"), "audit"], cwd=repo, env=env,
+                       capture_output=True, text=True)
+    assert r.returncode != 0
+    assert "Foundry scripts not provisioned" in r.stderr
+    assert "npm-audit-ratchet.mjs" in r.stderr
