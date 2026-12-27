@@ -64,7 +64,7 @@ set -eu
 # <file> <sha256 of that file at FOUNDRY_SCRIPTS_REF>, one per line. A bare name is
 # scripts/<name>; a path (the rule catalog) is fetched from there, cached by basename.
 scripts='
-foundry-task 2878d9ece10e6aef897fc19d2605c55616bdd0ee528470a4fcbc6aefca406430
+foundry-task 91d4bf465c593c140b5f12abba0b8efe2db6ac3e175a5161b708116f68ec8e7a
 foundry-verb-wrap bec5e917c13c22ed534ea0a3a49e33b099be35f05d8fc39473b0bd960fc4bf0e
 foundry-flaky 7636b33a80f8d73857f10dc909592681dd2d0f16fa798fb3f6cf4f12868af424
 codemap-check 31a57b4ec25237598abb29f34a28dbcbd1331cee0ca939a9dd8e9caa3985b5da

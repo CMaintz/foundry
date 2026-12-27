@@ -371,16 +371,18 @@ php_flaky() {
 
 # PMD is a JVM app whose release asset has no OS in its name, so it can't be a clean
 # [tools] entry; this installs the PMD_VERSION pin idempotently.
+# Fails on a failed download: an exit 0 here would leave no-var and the Java smell sensor
+# running later with no PMD at all.
 java_setup_pmd() {
-  # Deliberately without set -eu, as it has always run: changing that is its own fix.
-  set +eu
   dst="$HOME/.local/opt/pmd-bin-$PMD_VERSION"
   if [ -x "$dst/bin/pmd" ]; then exit 0; fi
   echo "Installing PMD $PMD_VERSION -> $dst"
   mkdir -p "$HOME/.local/opt"
-  curl -fsSL -o "/tmp/pmd-$PMD_VERSION.zip" "https://github.com/pmd/pmd/releases/download/pmd_releases/$PMD_VERSION/pmd-dist-$PMD_VERSION-bin.zip"
-  unzip -q -o "/tmp/pmd-$PMD_VERSION.zip" -d "$HOME/.local/opt"
-  rm -f "/tmp/pmd-$PMD_VERSION.zip"
+  # A per-run temp file, not a fixed /tmp name another user or run could plant or race.
+  zip=$(mktemp "$HOME/.local/opt/.pmd-$PMD_VERSION.XXXXXX")
+  trap 'rm -f "$zip"' EXIT
+  curl -fsSL -o "$zip" "https://github.com/pmd/pmd/releases/download/pmd_releases/$PMD_VERSION/pmd-dist-$PMD_VERSION-bin.zip"
+  unzip -q -o "$zip" -d "$HOME/.local/opt"
 }
 
 java_fix() { ./gradlew spotlessApply; }

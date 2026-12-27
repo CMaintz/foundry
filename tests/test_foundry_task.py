@@ -108,3 +108,24 @@ def test_smells_runs_foundry_smells_on_the_venv_python(tmp_path):
     assert Path(args[0]).name == "foundry-smells"
     assert args[2:] == ["--branch", subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
                                                    text=True).stdout.strip()]
+
+
+def pmd_setup(tmp_path, curl_body, **env):
+    """Run java setup:pmd with a stub curl; returns (result, install dir)."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "curl").write_text("#!/bin/sh\n" + curl_body, encoding="utf-8")
+    (bin_dir / "curl").chmod(0o755)
+    home = tmp_path / "home"
+    home.mkdir()
+    run_env = {**os.environ, "FOUNDRY_STACK": "java", "HOME": str(home), "PMD_VERSION": "7.27.0",
+               "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", **env}
+    r = subprocess.run([SH, str(TASK), "setup:pmd"], env=run_env, capture_output=True, text=True)
+    return r, home / ".local" / "opt" / "pmd-bin-7.27.0"
+
+
+def test_setup_pmd_fails_when_the_download_fails(tmp_path):
+    # Otherwise the gate's no-var and Java smell checks later run with no PMD at all.
+    r, dst = pmd_setup(tmp_path, "exit 22\n")
+    assert r.returncode != 0
+    assert not dst.exists()
