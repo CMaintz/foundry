@@ -97,7 +97,9 @@ setup_habit_hooks() {
 # habit-hooks is missing - a broken setup (run `mise install`), and CONTRACT says
 # divergence is a bug, not a thing to skip.
 # $1 = "counts" runs it through foundry-smells, which tees the sensor JSON to write
-# per-smell counts for loop-report; the gate decision is identical.
+# per-smell counts for loop-report; the gate decision is identical. foundry-smells runs on
+# the venv's own interpreter, not its python3 shebang: on Windows `python3` can resolve to
+# the Microsoft Store stub, which would fail lint in every repo with a baseline.
 smells() {
   dst="$HOME/.local/opt/$HABIT_HOOKS_PLUGIN-$HABIT_HOOKS_VERSION"
   hh="$dst/bin/habit-hooks"; [ -x "$hh" ] || hh="$dst/Scripts/habit-hooks.exe"
@@ -107,7 +109,11 @@ smells() {
   if [ -z "$mb" ]; then echo "smells: cannot resolve base '${FOUNDRY_BASE_REF:-origin/main}'; skipping"; exit 0; fi
   [ -x "$hh" ] || { echo "smells: pinned habit-hooks not found at $dst (run 'mise install')" >&2; exit 1; }
   echo "smells: $("$hh" --version) --branch base=$mb"
-  if [ "${1:-}" = counts ]; then need foundry-smells; exec foundry-smells "$hh" --branch "$mb"; fi
+  if [ "${1:-}" = counts ]; then
+    need foundry-smells
+    py="$dst/bin/python"; [ -x "$py" ] || py="$dst/Scripts/python.exe"
+    exec "$py" "$here/foundry-smells" "$hh" --branch "$mb"
+  fi
   exec "$hh" --branch "$mb"
 }
 

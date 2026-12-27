@@ -80,3 +80,31 @@ def test_unknown_task_fails_instead_of_passing():
     assert r.returncode == 2
     assert "no task 'lnit'" in r.stderr
 
+
+
+def test_smells_runs_foundry_smells_on_the_venv_python(tmp_path):
+    # foundry-smells is a python3-shebang script; on Windows `python3` can be the Store stub,
+    # so smells must hand it to the habit-hooks venv's own interpreter, not the shebang.
+    venv = tmp_path / "home" / ".local" / "opt" / "habit-hooks-typescript-1.5.0" / "bin"
+    venv.mkdir(parents=True)
+    calls = tmp_path / "python-calls"
+    (venv / "habit-hooks").write_text("#!/bin/sh\necho habit-hooks 1.5.0\n", encoding="utf-8")
+    (venv / "python").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{calls.as_posix()}"\n', encoding="utf-8")
+    for f in venv.iterdir():
+        f.chmod(0o755)
+    repo = tmp_path / "repo"
+    (repo / ".habit-hooks").mkdir(parents=True)
+    (repo / ".habit-hooks" / "config.toml").write_text("", encoding="utf-8")
+    (repo / ".habit-hooks" / "snooze.json").write_text("{}", encoding="utf-8")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "init", "-q"], cwd=repo, check=True)
+    subprocess.run([*git, "add", "-A"], cwd=repo, check=True)
+    subprocess.run([*git, "commit", "-qm", "c"], cwd=repo, check=True)
+    env = {**os.environ, "FOUNDRY_STACK": "ts", "HOME": str(tmp_path / "home"), "FOUNDRY_BASE_REF": "HEAD",
+           "HABIT_HOOKS_PLUGIN": "habit-hooks-typescript", "HABIT_HOOKS_VERSION": "1.5.0"}
+    r = subprocess.run([SH, str(TASK), "smells"], cwd=repo, env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    args = calls.read_text(encoding="utf-8").splitlines()
+    assert Path(args[0]).name == "foundry-smells"
+    assert args[2:] == ["--branch", subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
+                                                   text=True).stdout.strip()]

@@ -43,7 +43,8 @@ function miseFiles() {
       .filter((name) => name.endsWith('.toml'))
       .map((name) => join('mise', name));
   } catch {}
-  return ['mise.toml', ...templates];
+  // scripts/foundry-task holds the templates' verb bodies, so it is scanned with them.
+  return ['mise.toml', 'scripts/foundry-task', ...templates];
 }
 
 function bannedReference(text) {
@@ -83,6 +84,10 @@ test('the guard bans calling a Jev script and allows running its tests', () => {
 
 test('the root mise.toml is scanned with the mise templates', () => {
   assert.ok(miseFiles().includes('mise.toml'));
+});
+
+test('the verb bodies in foundry-task are scanned with the mise templates', () => {
+  assert.ok(miseFiles().includes('scripts/foundry-task'));
 });
 
 test('the leash pattern bans Jev-calling commands and allows the deterministic ones', () => {
